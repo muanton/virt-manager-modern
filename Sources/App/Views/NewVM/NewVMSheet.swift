@@ -363,6 +363,7 @@ struct NewVMSheet: View {
             defer { working = false }
             do {
                 var diskPath: String?
+                var diskFormat = "qcow2"
                 if installMethod == "import" {
                     diskPath = importPath
                 } else if enableStorage {
@@ -374,9 +375,17 @@ struct NewVMSheet: View {
                             capacityBytes: UInt64(max(1, newSize) * 1024 * 1024 * 1024),
                             format: newFormat)
                         diskPath = vol.path
+                        diskFormat = newFormat
                     case "existing": diskPath = existingDisk
                     default: diskPath = customPath
                     }
+                }
+                // Existing / imported disks: declare the volume's real format
+                // (a raw image declared qcow2 won't start).
+                let createdNew = installMethod != "import" && enableStorage && storageMode == "new"
+                if !createdNew, let p = diskPath {
+                    let vol = session.volumes.first { $0.path == p }
+                    diskFormat = DeviceBuilder.imageFormat(volumeFormat: vol?.format, path: p) ?? diskFormat
                 }
 
                 let install: NewVMSpec.Install =
@@ -385,7 +394,8 @@ struct NewVMSheet: View {
                 let netSource = networkSel == "__bridge__" ? "bridge:\(bridge)" : networkSel
                 let spec = NewVMSpec(name: name, os: guestOS, firmware: firmware,
                                      memoryMiB: Int(memoryMiB), vcpus: vcpus, install: install,
-                                     diskPath: diskPath, networkSource: netSource, graphics: graphics)
+                                     diskPath: diskPath, diskFormat: diskFormat,
+                                     networkSource: netSource, graphics: graphics)
                 let caps = session.domainCaps
                 let xml = DomainTemplate.buildXML(spec, domainType: caps.domainType,
                                                   emulator: caps.emulator, arch: caps.arch)

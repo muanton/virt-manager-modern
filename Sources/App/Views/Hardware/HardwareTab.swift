@@ -55,7 +55,9 @@ struct HardwareTab: View {
             titleVisibility: .visible,
             presenting: confirmRemove
         ) { d in
-            if model.isRunning && HardwareModel.isHotpluggable(d.kind) {
+            // Live detach reloads the definition, so it's only offered when no
+            // other edits are staged (they'd be discarded).
+            if model.isRunning && model.isHotpluggable(d) && !model.dirty {
                 Button("Detach Now (live)", role: .destructive) {
                     Task { if await model.detachDeviceLive(id: d.id) { selection = .general } }
                     confirmRemove = nil

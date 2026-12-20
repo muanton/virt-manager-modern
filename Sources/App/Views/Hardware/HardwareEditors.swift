@@ -107,6 +107,10 @@ struct CPUsEditor: View {
                     let clamped = min(max(n, 1), 256)
                     if clamped != n { vcpu = clamped }
                     if clamped != model.vcpu { model.setCPU(clamped) }
+                    // The model keeps an explicit topology matching the count.
+                    if topoEnabled, let t = model.cpuTopology {
+                        sockets = t.sockets; cores = t.cores; threads = t.threads
+                    }
                 }
                 if model.isRunning {
                     Button("Apply to Running VM") {
@@ -153,6 +157,7 @@ struct CPUsEditor: View {
 
     private func pushTopology(enabled: Bool) {
         model.setCPUTopology(enabled ? (sockets, cores, threads) : nil)
+        if enabled { vcpu = model.vcpu }   // topology product is the vCPU count
     }
 }
 

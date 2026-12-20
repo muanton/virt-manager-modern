@@ -88,9 +88,21 @@ private struct SessionSection: View {
             case .failed(let msg):
                 VStack(alignment: .leading, spacing: 4) {
                     Label(msg, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red).lineLimit(3)
-                    Button("Retry") { reconnect() }
-                        .buttonStyle(.link).font(.caption)
+                        .foregroundStyle(.red)
+                        .font(.callout)
+                        .lineLimit(5)
+                        .help(session.failureDetail ?? msg)
+                    HStack(spacing: 12) {
+                        Button("Retry") { reconnect() }
+                        if let host = session.config.sshHost {
+                            Button("Open in Terminal") {
+                                QuickConnect.openHostSSH(host: host, user: session.config.sshUser,
+                                                         port: session.config.sshPort)
+                            }
+                            .help("Connect once with ssh to accept the host key or unlock your key")
+                        }
+                    }
+                    .buttonStyle(.link).font(.caption)
                 }
             case .disconnected:
                 Button {
@@ -143,15 +155,17 @@ private struct SessionSection: View {
         if session.isConnected {
             let running = session.domains.filter(\.isActive).count
             let defined = session.domains.count
-            Group {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(running) of \(defined) VMs running")
                 if let mem = session.hostMemoryStats ?? session.hostSummary?.memory,
                    let used = mem.usedKiB,
                    let total = mem.totalKiB ?? session.hostSummary?.node.memoryKiB {
-                    Text("\(Format.memory(kiB: used)) of \(Format.memory(kiB: total)) · \(running)/\(defined) running")
-                } else {
-                    Text("\(running)/\(defined) VMs running")
+                    // Compact so it fits beside the status dot and menu button.
+                    Text("RAM \(Format.memory(kiB: used)) / \(Format.memory(kiB: total))")
+                        .help("Host memory in use (excluding page cache and buffers) of total")
                 }
             }
+            .lineLimit(1)
             .font(.caption)
             .foregroundStyle(.secondary)
             .monospacedDigit()
@@ -258,7 +272,9 @@ private struct DomainRow: View {
     private var statsCaption: some View {
         if domain.isActive, let s = stats {
             VStack(alignment: .leading, spacing: 1) {
-                Text("\(stateLabel) · CPU \(Int(s.cpuPercent))% · RAM \(Format.memory(kiB: s.memUsedKiB))")
+                Text(s.memUsedKiB > 0
+                     ? "\(stateLabel) · CPU \(Int(s.cpuPercent))% · RAM \(Format.memory(kiB: s.memUsedKiB))"
+                     : "\(stateLabel) · CPU \(Int(s.cpuPercent))%")
                 Text("Disk read \(Format.rate(bytesPerSecond: s.diskReadBps)) · write \(Format.rate(bytesPerSecond: s.diskWriteBps))")
                 Text("Net in \(Format.rate(bytesPerSecond: s.netRxBps)) · out \(Format.rate(bytesPerSecond: s.netTxBps))")
             }

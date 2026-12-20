@@ -8,9 +8,20 @@ public struct DiskInfo: Identifiable, Sendable {
     public let id = UUID()
     public var device: String      // disk, cdrom, floppy
     public var driverType: String? // qcow2, raw…
-    public var source: String?     // file path or block dev
+    public var source: String?     // file path, block dev, or volume name (type='volume')
     public var target: String      // vda, sda…
     public var bus: String?        // virtio, sata, scsi…
+    public var pool: String? = nil // storage pool, for type='volume' disks
+    public var readOnly = false
+    public var shareable = false
+
+    /// Stable identity of the disk's backing storage: the path for file/block
+    /// disks, "pool/volume" for pool-volume disks (never starts with "/").
+    public var sourceKey: String? {
+        guard let source, !source.isEmpty else { return nil }
+        if let pool { return "\(pool)/\(source)" }
+        return source
+    }
 }
 
 public struct NICInfo: Identifiable, Sendable {
@@ -48,9 +59,41 @@ public struct DomainConfig {
 
     // MARK: - CPU
 
+    /// Maximum vCPU count (`<vcpu>` text). Setting it makes the guest boot with
+    /// exactly that many: a `current` attribute is dropped (libvirt rejects
+    /// max < current, and a stale lower `current` would silently win), and an
+    /// explicit `<topology>` is adjusted so its product still matches.
     public var vcpu: Int {
-        get { Int(root.elements(forName: "vcpu").first?.stringValue ?? "") ?? 1 }
-        set { setElementText("vcpu", value: String(newValue)) }
+        get { Int(root.elements(forName: "vcpu").first?.stringValue?.trimmed ?? "") ?? 1 }
+        set {
+            setElementText("vcpu", value: String(newValue))
+            if let v = root.elements(forName: "vcpu").first { Self.setAttr(v, "current", nil) }
+            syncTopology(toVcpus: newValue)
+        }
+    }
+
+    /// vCPUs the guest boots with (`current` attribute, else the maximum).
+    public var vcpuCurrent: Int {
+        if let cur = root.elements(forName: "vcpu").first?.attribute(forName: "current")?.stringValue,
+           let n = Int(cur) { return n }
+        return vcpu
+    }
+
+    private func syncTopology(toVcpus n: Int) {
+        guard n > 0, let t = root.elements(forName: "cpu").first?.elements(forName: "topology").first
+        else { return }
+        func v(_ a: String) -> Int { max(1, Int(t.attribute(forName: a)?.stringValue ?? "") ?? 1) }
+        let product = v("sockets") * v("dies") * v("clusters") * v("cores") * v("threads")
+        guard product != n else { return }
+        let others = v("sockets") * v("dies") * v("clusters") * v("threads")
+        if n % others == 0 {
+            Self.setAttr(t, "cores", String(n / others))
+        } else {
+            for a in ["sockets", "dies", "clusters", "threads"] where t.attribute(forName: a) != nil {
+                Self.setAttr(t, a, "1")
+            }
+            Self.setAttr(t, "cores", String(n))
+        }
     }
 
     // MARK: - Memory (always stored/exposed in KiB)
@@ -118,18 +161,23 @@ public struct DomainConfig {
     // MARK: - Read-only device inventory
 
     public var disks: [DiskInfo] {
-        devices(named: "disk").map { d in
-            DiskInfo(
-                device: d.attribute(forName: "device")?.stringValue ?? "disk",
-                driverType: d.elements(forName: "driver").first?.attribute(forName: "type")?.stringValue,
-                source: d.elements(forName: "source").first.flatMap {
-                    $0.attribute(forName: "file")?.stringValue
-                        ?? $0.attribute(forName: "dev")?.stringValue
-                        ?? $0.attribute(forName: "volume")?.stringValue
-                },
-                target: d.elements(forName: "target").first?.attribute(forName: "dev")?.stringValue ?? "?",
-                bus: d.elements(forName: "target").first?.attribute(forName: "bus")?.stringValue)
-        }
+        devices(named: "disk").map(Self.diskInfo)
+    }
+
+    private static func diskInfo(_ d: XMLElement) -> DiskInfo {
+        let src = d.elements(forName: "source").first
+        let volume = src?.attribute(forName: "volume")?.stringValue
+        return DiskInfo(
+            device: d.attribute(forName: "device")?.stringValue ?? "disk",
+            driverType: d.elements(forName: "driver").first?.attribute(forName: "type")?.stringValue,
+            source: src?.attribute(forName: "file")?.stringValue
+                ?? src?.attribute(forName: "dev")?.stringValue
+                ?? volume,
+            target: d.elements(forName: "target").first?.attribute(forName: "dev")?.stringValue ?? "?",
+            bus: d.elements(forName: "target").first?.attribute(forName: "bus")?.stringValue,
+            pool: volume != nil ? src?.attribute(forName: "pool")?.stringValue : nil,
+            readOnly: !d.elements(forName: "readonly").isEmpty,
+            shareable: !d.elements(forName: "shareable").isEmpty)
     }
 
     public var interfaces: [NICInfo] {
@@ -287,7 +335,9 @@ public struct DomainConfig {
     /// block without the `firmware='efi'` attribute makes libvirt reject the define
     /// ("cannot use feature-based firmware autoselection when ... disabled").
     public func setFirmware(efi: Bool) {
-        guard let os = root.elements(forName: "os").first else { return }
+        // No-op when unchanged: re-selecting UEFI must not discard an explicit
+        // loader/NVRAM or the secure-boot feature preferences.
+        guard efi != firmwareIsEFI, let os = root.elements(forName: "os").first else { return }
         for name in ["loader", "nvram", "firmware"] {
             for e in os.elements(forName: name) { os.removeChild(at: e.index) }
         }
@@ -312,6 +362,16 @@ public struct DomainConfig {
         set {
             let cpu = Self.childElement(root, "cpu", create: true)!
             Self.setAttr(cpu, "mode", newValue.isEmpty ? nil : newValue)
+            // libvirt only accepts `migratable` for host-passthrough / maximum
+            // (virt-manager writes it by default), and a named <model> belongs to
+            // custom mode only.
+            if !["host-passthrough", "maximum"].contains(newValue) {
+                Self.setAttr(cpu, "migratable", nil)
+            }
+            if ["host-passthrough", "host-model", "maximum"].contains(newValue) {
+                for m in cpu.elements(forName: "model") { cpu.removeChild(at: m.index) }
+                Self.setAttr(cpu, "match", nil)
+            }
         }
     }
     public var cpuModelName: String {
@@ -341,6 +401,11 @@ public struct DomainConfig {
                 Self.setAttr(t, "sockets", String(topo.sockets))
                 Self.setAttr(t, "cores", String(topo.cores))
                 Self.setAttr(t, "threads", String(topo.threads))
+                // dies/clusters aren't editable here; pin them to 1 so the product
+                // the editor shows is the product libvirt checks.
+                for a in ["dies", "clusters"] where t.attribute(forName: a) != nil {
+                    Self.setAttr(t, a, "1")
+                }
             } else if let t = cpu.elements(forName: "topology").first {
                 cpu.removeChild(at: t.index)
             }
@@ -576,20 +641,29 @@ public struct DomainConfig {
     }
 
     public func appendDeviceXML(_ xml: String) throws {
-        devicesElement().addChild(try Self.parseDeviceElement(xml))
+        let el = try Self.parseDeviceElement(xml)
+        devicesElement().addChild(el)
+        if el.name == "filesystem",
+           el.elements(forName: "driver").first?.attribute(forName: "type")?.stringValue == "virtiofs" {
+            ensureSharedMemoryBacking()
+        }
     }
 
     /// Typed view of a specific disk / interface device, for the editors.
     public func disk(id: String) -> DiskInfo? {
-        guard let d = element(forDeviceID: id) else { return nil }
-        return DiskInfo(
-            device: d.attribute(forName: "device")?.stringValue ?? "disk",
-            driverType: d.elements(forName: "driver").first?.attribute(forName: "type")?.stringValue,
-            source: d.elements(forName: "source").first.flatMap {
-                $0.attribute(forName: "file")?.stringValue ?? $0.attribute(forName: "dev")?.stringValue
-            },
-            target: d.elements(forName: "target").first?.attribute(forName: "dev")?.stringValue ?? "?",
-            bus: d.elements(forName: "target").first?.attribute(forName: "bus")?.stringValue)
+        guard let d = element(forDeviceID: id), d.name == "disk" else { return nil }
+        var info = Self.diskInfo(d)
+        if info.pool != nil { info.source = nil }   // a volume name is not a path
+        return info
+    }
+
+    /// Positional id (`disk-N`) of the disk with target `dev`, if any. Used to
+    /// map a device between the saved and the running definition, whose
+    /// device order can differ.
+    public func diskDeviceID(forTarget dev: String) -> String? {
+        devices(named: "disk").firstIndex {
+            $0.elements(forName: "target").first?.attribute(forName: "dev")?.stringValue == dev
+        }.map { "disk-\($0)" }
     }
 
     public func nic(id: String) -> NICInfo? {
@@ -603,16 +677,40 @@ public struct DomainConfig {
             mac: i.elements(forName: "mac").first?.attribute(forName: "address")?.stringValue)
     }
 
-    /// Next free disk target name for a bus (e.g. vdb, sdb).
+    /// Next free disk target name for a bus (e.g. vdb, sdb, hdc), continuing
+    /// past z the way libvirt does (vdz → vdaa).
     public func nextTargetDev(bus: String) -> String {
-        let prefix = (bus == "sata" || bus == "scsi") ? "sd" : "vd"
-        let used = Set(devices(named: "disk").compactMap {
+        nextTargetDev(bus: bus, excluding: nil)
+    }
+
+    private func nextTargetDev(bus: String, excluding skip: XMLElement?) -> String {
+        let prefix = Self.targetPrefix(bus: bus)
+        let used = Set(devices(named: "disk").filter { $0 !== skip }.compactMap {
             $0.elements(forName: "target").first?.attribute(forName: "dev")?.stringValue
         })
-        for c in "abcdefghijklmnopqrstuvwxyz" where !used.contains("\(prefix)\(c)") {
-            return "\(prefix)\(c)"
+        var i = 0
+        while used.contains(prefix + Self.diskSuffix(i)) { i += 1 }
+        return prefix + Self.diskSuffix(i)
+    }
+
+    static func targetPrefix(bus: String) -> String {
+        switch bus {
+        case "sata", "scsi", "usb": return "sd"
+        case "ide": return "hd"
+        case "fdc": return "fd"
+        default: return "vd"
         }
-        return "\(prefix)z"
+    }
+
+    /// 0 → a, 25 → z, 26 → aa, 27 → ab … (libvirt's virIndexToDiskName).
+    static func diskSuffix(_ index: Int) -> String {
+        var i = index
+        var s = ""
+        repeat {
+            s = String(UnicodeScalar(UInt8(97 + i % 26))) + s
+            i = i / 26 - 1
+        } while i >= 0
+        return s
     }
 
     // MARK: - Schema-driven field access
@@ -638,6 +736,21 @@ public struct DomainConfig {
 
     public func setField(deviceID: String, _ loc: FieldLocator, string value: String?) {
         guard let el = element(forDeviceID: deviceID) else { return }
+        // Fields whose XML has coupled parts libvirt validates together.
+        switch (el.name ?? "", loc) {
+        case ("graphics", .attr("listen")):
+            setGraphicsListen(el, value)
+            return
+        case ("disk", .childAttr("target", "bus")):
+            if let value, !value.isEmpty { setDiskBus(el, value) }
+            return
+        case ("video", .childAttr("model", "type")):
+            // ram/vram/vram64/vgamem are qxl-only; libvirt rejects them otherwise.
+            if let value, value != "qxl", let model = el.elements(forName: "model").first {
+                for a in ["ram", "vram", "vram64", "vgamem"] { Self.setAttr(model, a, nil) }
+            }
+        default: break
+        }
         switch loc {
         case .attr(let a): Self.setAttr(el, a, value)
         case .childAttr(let c, let a):
@@ -654,6 +767,49 @@ public struct DomainConfig {
             target.stringValue = value
         case .boolChild, .custom: break
         }
+    }
+
+    /// libvirt writes the address twice — `listen` attribute and a
+    /// `<listen type='address'>` child — and rejects the define unless both
+    /// agree. nil returns to the hypervisor default (qemu.conf).
+    private func setGraphicsListen(_ el: XMLElement, _ value: String?) {
+        for l in el.elements(forName: "listen") {
+            let type = l.attribute(forName: "type")?.stringValue ?? "address"
+            if type == "address" || value != nil { el.removeChild(at: l.index) }
+        }
+        Self.setAttr(el, "listen", value)
+        guard let value, !value.isEmpty else { return }
+        let l = XMLElement(name: "listen")
+        Self.setAttr(l, "type", "address")
+        Self.setAttr(l, "address", value)
+        el.insertChild(l, at: 0)
+    }
+
+    /// Changes a disk's bus. The old `<address>` (PCI for virtio, drive for
+    /// SATA/SCSI) is invalid on the new bus, and the target name's prefix and
+    /// drive index must follow the bus, so both are re-derived.
+    private func setDiskBus(_ el: XMLElement, _ bus: String) {
+        let target = Self.childElement(el, "target", create: true)!
+        guard target.attribute(forName: "bus")?.stringValue != bus else { return }
+        Self.setAttr(target, "bus", bus)
+        for a in el.elements(forName: "address") { el.removeChild(at: a.index) }
+        let dev = target.attribute(forName: "dev")?.stringValue ?? ""
+        if !dev.hasPrefix(Self.targetPrefix(bus: bus)) || dev.isEmpty {
+            Self.setAttr(target, "dev", nextTargetDev(bus: bus, excluding: el))
+        }
+    }
+
+    /// Adds the shared memory backing virtiofs needs (vhost-user), unless the
+    /// domain already declares shared access.
+    public func ensureSharedMemoryBacking() {
+        let mb = Self.childElement(root, "memoryBacking", create: true)!
+        if mb.elements(forName: "source").isEmpty && mb.elements(forName: "hugepages").isEmpty {
+            let s = XMLElement(name: "source")
+            Self.setAttr(s, "type", "memfd")
+            mb.addChild(s)
+        }
+        let access = Self.childElement(mb, "access", create: true)!
+        Self.setAttr(access, "mode", "shared")
     }
 
     public func setField(deviceID: String, _ loc: FieldLocator, bool: Bool) {
@@ -677,8 +833,11 @@ public struct DomainConfig {
 
     /// XML for a clone of this domain: new name, fresh UUID, MACs stripped
     /// (libvirt regenerates), per-VM NVRAM dropped (regenerated from the
-    /// firmware template), and disk sources remapped per `diskPathMap`
-    /// (old path → new path; unmapped disks keep their source = shared).
+    /// firmware template), and disk sources remapped per `diskPathMap`, keyed
+    /// by `DiskInfo.sourceKey` (file path, block device, or "pool/volume").
+    /// A mapped path replaces the source (file or block by path); an empty
+    /// string skips the disk — CD-ROMs keep an empty drive, other disks are
+    /// detached. Unmapped disks keep their source, i.e. are shared.
     public func xmlForClone(newName: String, diskPathMap: [String: String]) -> String {
         let copy = root.copy() as! XMLElement
 
@@ -688,8 +847,15 @@ public struct DomainConfig {
             el.stringValue = value
             copy.insertChild(el, at: 0)
         }
-        setChildText("uuid", UUID().uuidString.lowercased())
+        let newUUID = UUID().uuidString.lowercased()
+        setChildText("uuid", newUUID)
         setChildText("name", newName)
+        // libvirt rejects an SMBIOS system uuid that differs from <uuid>.
+        for sys in copy.elements(forName: "sysinfo").flatMap({ $0.elements(forName: "system") }) {
+            for e in sys.elements(forName: "entry") where e.attribute(forName: "name")?.stringValue == "uuid" {
+                e.stringValue = newUUID
+            }
+        }
 
         // NVRAM is per-VM state — two clones must not share the file.
         for os in copy.elements(forName: "os") {
@@ -702,12 +868,17 @@ public struct DomainConfig {
                     for mac in el.elements(forName: "mac") { el.removeChild(at: mac.index) }
                 }
                 if el.name == "disk", let src = el.elements(forName: "source").first,
-                   let file = src.attribute(forName: "file")?.stringValue,
-                   let newPath = diskPathMap[file] {
-                    if newPath.isEmpty {
+                   let key = Self.diskInfo(el).sourceKey,
+                   let newPath = diskPathMap[key] {
+                    if !newPath.isEmpty {
+                        for a in ["file", "dev", "pool", "volume", "mode"] { Self.setAttr(src, a, nil) }
+                        let block = Self.isBlockPath(newPath)
+                        Self.setAttr(el, "type", block ? "block" : "file")
+                        Self.setAttr(src, block ? "dev" : "file", newPath)
+                    } else if ["cdrom", "floppy"].contains(el.attribute(forName: "device")?.stringValue ?? "") {
                         el.removeChild(at: src.index)   // skip → empty drive
                     } else {
-                        src.attribute(forName: "file")?.stringValue = newPath
+                        devs.removeChild(at: el.index)  // skip → detached
                     }
                 }
             }
@@ -715,14 +886,28 @@ public struct DomainConfig {
         return copy.xmlString(options: [.nodePrettyPrint])
     }
 
-    /// Sets a disk's backing file path.
-    public func setDiskSource(deviceID: String, path: String) {
+    /// True for host block devices (LVM / disk-pool volumes), which libvirt
+    /// must see as `type='block'` + `<source dev>` — QEMU's file driver
+    /// refuses them.
+    public static func isBlockPath(_ path: String) -> Bool { path.hasPrefix("/dev/") }
+
+    /// Sets a disk's backing path: `type='block'` for `/dev/…`, else a file.
+    /// `format` (a storage volume's format), when it's a QEMU image format,
+    /// also updates `<driver type>` — a raw volume declared qcow2 won't start.
+    public func setDiskSource(deviceID: String, path: String, format: String? = nil) {
         guard let el = element(forDeviceID: deviceID) else { return }
-        Self.setAttr(el, "type", "file")
+        let block = Self.isBlockPath(path)
+        Self.setAttr(el, "type", block ? "block" : "file")
         for old in el.elements(forName: "source") { el.removeChild(at: old.index) }
+        if el.attribute(forName: "device")?.stringValue != "cdrom",
+           let fmt = DeviceBuilder.imageFormat(volumeFormat: format, path: path) {
+            let driver = Self.childElement(el, "driver", create: true)!
+            if driver.attribute(forName: "name") == nil { Self.setAttr(driver, "name", "qemu") }
+            Self.setAttr(driver, "type", fmt)
+        }
         guard !path.isEmpty else { return }
         let s = XMLElement(name: "source")
-        Self.setAttr(s, "file", path)
+        Self.setAttr(s, block ? "dev" : "file", path)
         // libvirt expects <source> before <target>; append-only broke some defines.
         if let driver = el.elements(forName: "driver").first {
             el.insertChild(s, at: driver.index + 1)
@@ -1058,16 +1243,22 @@ public struct DomainConfig {
                 ?? src?.attribute(forName: "dev")?.stringValue ?? "?"
             let model = el.elements(forName: "model").first?
                 .attribute(forName: "type")?.stringValue ?? "?"
-            return "NIC (\(type), \(model)): \(source)"
+            // MAC keeps two NICs on the same network distinct.
+            let mac = el.elements(forName: "mac").first?.attribute(forName: "address")?.stringValue
+            return "NIC (\(type), \(model)): \(source)" + (mac.map { " [\($0)]" } ?? "")
         case "hostdev":
             let type = el.attribute(forName: "type")?.stringValue ?? "?"
             let src = el.elements(forName: "source").first
             if let bus = src?.elements(forName: "address").first {
                 let domain = bus.attribute(forName: "domain")?.stringValue ?? "0"
+                let pciBus = bus.attribute(forName: "bus")?.stringValue ?? "0"
                 let slot = bus.attribute(forName: "slot")?.stringValue ?? "0"
                 let func_ = bus.attribute(forName: "function")?.stringValue ?? "0"
-                return "Host device (\(type)): \(domain):\(slot).\(func_)"
+                return "Host device (\(type)): \(domain):\(pciBus):\(slot).\(func_)"
             }
+            let vendor = src?.elements(forName: "vendor").first?.attribute(forName: "id")?.stringValue
+            let product = src?.elements(forName: "product").first?.attribute(forName: "id")?.stringValue
+            if let vendor, let product { return "Host device (\(type)): \(vendor):\(product)" }
             return "Host device (\(type))"
         default:
             return "\(kind(for: el).label): \(compactDeviceXML(el))"

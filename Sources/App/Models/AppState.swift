@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import AppKit
+import ConsoleKit
 
 /// A sidebar selection: either a connection's host, or a VM within a session.
 enum SidebarSelection: Hashable {
@@ -52,6 +53,8 @@ final class AppState: ObservableObject {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.stopAllPortForwards() }
+            // Console tunnels too — ssh children outlive the app otherwise.
+            SSHTunnel.stopAll()
         }
     }
 
@@ -68,8 +71,13 @@ final class AppState: ObservableObject {
         sessions.first { $0.id == id }
     }
 
-    /// On launch, connect only the sessions marked autoconnect.
+    private var didAutoconnect = false
+
+    /// On launch, connect only the sessions marked autoconnect. Runs once per
+    /// app run — every window's `.task` calls it, and ⌘N must not reconnect.
     func connectAutostart() async {
+        guard !didAutoconnect else { return }
+        didAutoconnect = true
         await withTaskGroup(of: Void.self) { group in
             for s in sessions where s.config.autoconnect {
                 group.addTask { await s.connect() }

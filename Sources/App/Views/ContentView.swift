@@ -51,6 +51,10 @@ struct ContentView: View {
                 unavailable
             }
         }
+        .focusedSceneValue(\.appCommands, AppCommandContext(
+            canCreateVM: appState.sessions.contains(where: \.isConnected),
+            newVM: newVMForCurrentContext,
+            addConnection: { editor = ConnectionEditorContext(existing: nil) }))
         .sheet(item: $editor) { ctx in
             ConnectionEditorSheet(existing: ctx.existing) { config in
                 if ctx.existing != nil {
@@ -75,6 +79,15 @@ struct ContentView: View {
             DeleteVMSheet(session: ctx.session, domain: ctx.domain) {
                 if selection?.vmUUID == ctx.domain.uuid { selection = nil }
             }
+        }
+    }
+
+    /// ⇧⌘N targets the selected item's connection, else the first connected one.
+    private func newVMForCurrentContext() {
+        if let id = selection?.sessionID, let s = appState.session(id: id), s.isConnected {
+            newVMSession = s
+        } else if let s = appState.sessions.first(where: \.isConnected) {
+            newVMSession = s
         }
     }
 

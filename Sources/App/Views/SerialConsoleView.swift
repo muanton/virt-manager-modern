@@ -34,6 +34,9 @@ struct SerialConsoleView: NSViewRepresentable {
         private weak var terminal: TerminalView?
         private var handle: SerialConsoleHandle?
         private var receivedAny = false
+        /// Set once the view is torn down; a console that finishes opening
+        /// after that is closed immediately instead of leaking its stream.
+        private var isDisconnected = false
 
         init(session: ConnectionSession, uuid: String) {
             self.session = session
@@ -49,7 +52,7 @@ struct SerialConsoleView: NSViewRepresentable {
 
         private func connect() async {
             do {
-                handle = try await session.openSerialConsole(
+                let opened = try await session.openSerialConsole(
                     uuid: uuid,
                     onData: { [weak self] data in
                         Task { @MainActor [weak self] in
@@ -64,6 +67,8 @@ struct SerialConsoleView: NSViewRepresentable {
                             self?.terminal?.feed(text: msg)
                         }
                     })
+                guard !isDisconnected else { opened.close(); return }
+                handle = opened
             } catch {
                 terminal?.feed(text: "\r\n[\(error.localizedDescription)]\r\n")
                 return
@@ -87,6 +92,7 @@ struct SerialConsoleView: NSViewRepresentable {
 
         nonisolated func disconnect() {
             Task { @MainActor in
+                self.isDisconnected = true
                 self.handle?.close()
                 self.handle = nil
             }

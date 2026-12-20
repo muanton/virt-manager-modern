@@ -45,11 +45,40 @@ public final class VNCSession: ObservableObject {
     private var tunnel: SSHTunnel?
     private var connection: VNCConnection?
     private var coordinator: VNCCoordinator?
+    /// Bumped by every start/stop: a start whose tunnel finishes opening after
+    /// a stop (tab switch, VM selection change) must not resurrect itself.
+    private var generation = 0
+    nonisolated(unsafe) private var resignObserver: NSObjectProtocol?
 
-    public init() {}
+    public init() {
+        // ⌘-Tab / clicking another window releases modifiers *outside* the
+        // console, so the guest would keep ⌘ (Super) or ⌥ held down.
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated { self?.releaseModifiers(leaving: window) }
+        }
+    }
+
+    /// Feeds the framebuffer view a "no modifiers held" event; RoyalVNCKit
+    /// diffs it against what it last saw and sends the matching key-ups.
+    private func releaseModifiers(leaving window: NSWindow?) {
+        guard let fbView, let window, fbView.window === window,
+              let event = NSEvent.keyEvent(
+                with: .flagsChanged, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: 0)
+        else { return }
+        fbView.flagsChanged(with: event)
+    }
 
     public func start(_ target: ConsoleTarget, clipboardEnabled: Bool = true) async {
         guard canStart else { return }
+        generation += 1
+        let gen = generation
         status = .tunneling
 
         let host: String
@@ -60,6 +89,7 @@ public final class VNCSession: ObservableObject {
                                       remoteHost: target.remoteVNCHost, remotePort: target.vncPort)
                 try t.start()
                 try await t.waitUntilReady(timeout: 15)
+                guard gen == generation else { t.stop(); return }
                 tunnel = t
                 host = "127.0.0.1"
                 port = t.localPort
@@ -68,9 +98,10 @@ public final class VNCSession: ObservableObject {
                 port = target.vncPort
             }
         } catch {
-            status = .failed(error.localizedDescription)
+            if gen == generation { status = .failed(error.localizedDescription) }
             return
         }
+        guard gen == generation else { return }
 
         status = .connecting
         let settings = VNCConnection.Settings(
@@ -85,6 +116,8 @@ public final class VNCSession: ObservableObject {
             colorDepth: .depth24Bit,
             frameEncodings: VNCFrameEncodingType.defaultFrameEncodings)
 
+        // A retry after failure/disconnect: drop the old connection first.
+        connection?.disconnect()
         let conn = VNCConnection(settings: settings)
         let coord = VNCCoordinator(session: self, password: target.password)
         conn.delegate = coord
@@ -94,6 +127,7 @@ public final class VNCSession: ObservableObject {
     }
 
     public func stop() {
+        generation += 1
         connection?.disconnect()
         connection = nil
         coordinator = nil
@@ -114,6 +148,7 @@ public final class VNCSession: ObservableObject {
     }
 
     deinit {
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
         connection?.disconnect()
         tunnel?.stop()
     }
@@ -127,7 +162,8 @@ public final class VNCSession: ObservableObject {
 
     // MARK: - Coordinator callbacks (always on main)
 
-    func handleState(_ state: VNCConnection.ConnectionState) {
+    func handleState(_ connection: VNCConnection, _ state: VNCConnection.ConnectionState) {
+        guard connection === self.connection else { return }
         switch state.status {
         case .connecting:   status = .connecting
         case .connected:    if framebufferView != nil { status = .connected }
@@ -142,6 +178,7 @@ public final class VNCSession: ObservableObject {
     }
 
     func installFramebuffer(_ connection: VNCConnection, _ framebuffer: VNCFramebuffer) {
+        guard connection === self.connection else { return }
         lastFramebuffer = framebuffer
         let view = VNCCAFramebufferView(
             frame: CGRect(origin: .zero, size: framebuffer.size.cgSize),
@@ -154,6 +191,7 @@ public final class VNCSession: ObservableObject {
 
     func forwardUpdate(_ connection: VNCConnection, _ fb: VNCFramebuffer,
                        _ x: UInt16, _ y: UInt16, _ w: UInt16, _ h: UInt16) {
+        guard connection === self.connection else { return }
         lastFramebuffer = fb
         fbView?.connection(connection, didUpdateFramebuffer: fb, x: x, y: y, width: w, height: h)
     }
@@ -176,7 +214,7 @@ final class VNCCoordinator: NSObject, VNCConnectionDelegate, @unchecked Sendable
 
     func connection(_ connection: VNCConnection,
                     stateDidChange connectionState: VNCConnection.ConnectionState) {
-        DispatchQueue.main.async { [weak session] in session?.handleState(connectionState) }
+        DispatchQueue.main.async { [weak session] in session?.handleState(connection, connectionState) }
     }
 
     func connection(_ connection: VNCConnection,

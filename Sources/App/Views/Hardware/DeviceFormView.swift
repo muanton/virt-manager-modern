@@ -95,6 +95,8 @@ struct DeviceFormView: View {
     private func menuRow(_ field: DeviceField, _ opts: [MenuOption]) -> some View {
         let cur = model.fieldString(device.id, field.locator)
         var options = opts
+        // Q35 has no IDE controller; IDE is only offered on i440FX.
+        if field.id == "bus" && model.chipsetIsQ35 { options.removeAll { $0.value == "ide" } }
         if !cur.isEmpty && !options.contains(where: { $0.value == cur }) {
             options.insert(MenuOption(cur), at: 0)
         }
@@ -214,7 +216,11 @@ private struct StorageSourceRow: View {
     var body: some View {
         Picker(isISO ? "ISO Image" : "Storage", selection: Binding(
             get: { current },
-            set: { if !$0.isEmpty { model.setDiskSource(device.id, path: $0) } })) {
+            set: { path in
+                guard !path.isEmpty else { return }
+                let vol = matchingVolumes.first { $0.path == path }
+                model.setDiskSource(device.id, path: path, format: vol?.format)
+            })) {
             if current.isEmpty { Text("None").tag("") }
             ForEach(matchingVolumes) { vol in
                 Text("\(vol.name)  (\(vol.pool))").tag(vol.path)
@@ -263,7 +269,7 @@ private struct StorageSourceRow: View {
             defer { working = false }
             if let vol = await model.createVolume(pool: newPool, name: newName,
                                                   sizeGiB: newSizeGiB, format: newFormat) {
-                model.setDiskSource(device.id, path: vol.path)
+                model.setDiskSource(device.id, path: vol.path, format: vol.format ?? newFormat)
                 creating = false
             }
         }

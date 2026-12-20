@@ -13,7 +13,9 @@ struct AddHardwareSheet: View {
         case serial = "Serial", console = "Console", channel = "Channel"
         case usbhost = "USB Host Device", pcihost = "PCI Host Device"
         case watchdog = "Watchdog", rng = "RNG", tpm = "TPM"
-        case filesystem = "Filesystem", smartcard = "Smartcard", memballoon = "Memory Balloon"
+        // No smartcard: it needs SPICE client smartcard support, which the macOS
+        // console doesn't have.
+        case filesystem = "Filesystem", memballoon = "Memory Balloon"
         var id: String { rawValue }
     }
     @State private var category: Category = .disk
@@ -108,7 +110,6 @@ struct AddHardwareSheet: View {
         case .memballoon: return model.addBlockReason(for: .memballoon)
         case .tpm:        return model.addBlockReason(for: .tpm)
         case .watchdog:   return model.addBlockReason(for: .watchdog)
-        case .smartcard:  return model.addBlockReason(for: .smartcard)
         default:          return nil
         }
     }
@@ -143,17 +144,20 @@ struct AddHardwareSheet: View {
                     Text("Select…").tag("")
                     ForEach(diskVolumes) { Text("\($0.name) (\($0.pool))").tag($0.path) }
                 }
+                .onChange(of: volumePath) { _, p in adoptFormat(of: p) }
             case "new":
                 LabeledContent("Name") { TextField("disk", text: $newName) }
                 Picker("Pool", selection: $newPool) { ForEach(model.storagePools, id: \.self) { Text($0) } }
-                Picker("Format", selection: $diskFormat) { Text("qcow2").tag("qcow2"); Text("raw").tag("raw") }
                 LabeledContent("Size (GiB)") {
                     TextField("", value: $newSize, format: .number).frame(width: 80).multilineTextAlignment(.trailing)
                 }
             default:
                 LabeledContent("Path") { TextField("/var/lib/libvirt/images/disk.qcow2", text: $customPath) }
+                    .onChange(of: customPath) { _, p in adoptFormat(of: p) }
             }
-            Picker("Bus", selection: $diskBus) { ForEach(["virtio","sata","scsi","usb","ide"], id: \.self) { Text($0) } }
+            // Must match the image's real format — a raw image declared qcow2 won't start.
+            Picker("Format", selection: $diskFormat) { Text("qcow2").tag("qcow2"); Text("raw").tag("raw") }
+            Picker("Bus", selection: $diskBus) { ForEach(busOptions(["virtio","sata","scsi","usb","ide"]), id: \.self) { Text($0) } }
         case .cdrom:
             Picker("ISO", selection: $volumePath) {
                 Text("Empty drive").tag("")
@@ -164,7 +168,7 @@ struct AddHardwareSheet: View {
                 .sheet(isPresented: $showingUpload) {
                     UploadISOSheet(session: model.session) { path in volumePath = path }
                 }
-            Picker("Bus", selection: $cdromBus) { ForEach(["sata","ide","scsi"], id: \.self) { Text($0) } }
+            Picker("Bus", selection: $cdromBus) { ForEach(busOptions(["sata","ide","scsi"]), id: \.self) { Text($0) } }
         case .network:
             Picker("Source", selection: $netSel) {
                 ForEach(model.networks) { Text("Virtual network: \($0.name)").tag("net:\($0.name)") }
@@ -183,6 +187,7 @@ struct AddHardwareSheet: View {
             Picker("Model", selection: $soundModel) { ForEach(["ich9","ich6","ac97","usb"], id: \.self) { Text($0) } }
         case .controller:
             Picker("Type", selection: $ctrlType) { ForEach(["usb","scsi","virtio-serial","sata","pci"], id: \.self) { Text($0) } }
+                .onChange(of: ctrlType) { _, t in ctrlModel = defaultControllerModel(t) }
             LabeledContent("Model") { TextField("default", text: $ctrlModel) }
         case .serial, .console:
             Text("Adds a \(category.rawValue.lowercased()) (PTY).").foregroundStyle(.secondary)
@@ -190,14 +195,13 @@ struct AddHardwareSheet: View {
             Picker("Target", selection: $channelTarget) {
                 Text("SPICE agent").tag("com.redhat.spice.0")
                 Text("QEMU guest agent").tag("org.qemu.guest_agent.0")
-                Text("WebDAV").tag("org.spice-space.webdav.0")
             }
         case .usbhost:
             hostDevicePicker(devices: model.usbDevices, selection: $usbSel)
         case .pcihost:
             hostDevicePicker(devices: model.pciDevices, selection: $pciSel)
         case .watchdog:
-            Picker("Model", selection: $wdModel) { ForEach(["i6300esb","ib700","diag288"], id: \.self) { Text($0) } }
+            Picker("Model", selection: $wdModel) { ForEach(["i6300esb","ib700"], id: \.self) { Text($0) } }
             Picker("Action", selection: $wdAction) { ForEach(["reset","poweroff","shutdown","pause","dump","none"], id: \.self) { Text($0) } }
         case .tpm:
             Picker("Model", selection: $tpmModel) { Text("TIS").tag("tpm-tis"); Text("CRB").tag("tpm-crb") }
@@ -205,7 +209,9 @@ struct AddHardwareSheet: View {
         case .filesystem:
             LabeledContent("Source (host)") { TextField("/host/path", text: $fsSource) }
             LabeledContent("Target tag") { TextField("mount0", text: $fsTarget) }
-        case .rng, .smartcard, .memballoon:
+            Text("virtiofs also turns on shared guest memory, which it requires.")
+                .font(.caption).foregroundStyle(.secondary)
+        case .rng, .memballoon:
             Text("Adds a \(category.rawValue.lowercased()) with default settings.").foregroundStyle(.secondary)
         }
     }
@@ -243,12 +249,43 @@ struct AddHardwareSheet: View {
         }
     }
 
+    /// Live attach is offered only for what QEMU can hot-plug (no CD-ROMs, no
+    /// SATA/IDE disks), and only with no other staged edits — attaching
+    /// reloads the definition, which would discard them.
     private var hotpluggable: Bool {
-        guard model.isRunning else { return false }
+        guard model.isRunning, !model.dirty else { return false }
         switch category {
-        case .disk, .cdrom, .network, .usbhost: return true
+        case .disk: return HardwareModel.isHotpluggable(kind: .disk, diskBus: diskBus)
+        case .network, .usbhost: return true
         default: return false
         }
+    }
+
+    /// Pre-selects the format of the chosen volume (or one implied by the path).
+    private func adoptFormat(of path: String) {
+        let vol = model.volumes.first { $0.path == path }
+        if let f = DeviceBuilder.imageFormat(volumeFormat: vol?.format, path: path),
+           ["qcow2", "raw"].contains(f) {
+            diskFormat = f
+        }
+    }
+
+    private func busOptions(_ buses: [String]) -> [String] {
+        model.chipsetIsQ35 ? buses.filter { $0 != "ide" } : buses
+    }
+
+    private func defaultControllerModel(_ type: String) -> String {
+        switch type {
+        case "usb": return "qemu-xhci"
+        case "scsi": return "virtio-scsi"
+        case "pci": return model.chipsetIsQ35 ? "pcie-root-port" : "pci-bridge"
+        default: return ""
+        }
+    }
+
+    private func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: "'", with: "&apos;").replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     private func add() {
@@ -296,7 +333,9 @@ struct AddHardwareSheet: View {
             : "<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>"
         case .video:   return "<video><model type='\(videoModel)' heads='1'/></video>"
         case .sound:   return "<sound model='\(soundModel)'/>"
-        case .controller: return "<controller type='\(ctrlType)' model='\(ctrlModel)'/>"
+        case .controller:
+            let m = ctrlModel.trimmingCharacters(in: .whitespaces)
+            return "<controller type='\(ctrlType)'\(m.isEmpty ? "" : " model='\(esc(m))'")/>"
         case .serial:  return "<serial type='pty'/>"
         case .console: return "<console type='pty'/>"
         case .channel:
@@ -312,8 +351,8 @@ struct AddHardwareSheet: View {
         case .watchdog: return "<watchdog model='\(wdModel)' action='\(wdAction)'/>"
         case .tpm:      return "<tpm model='\(tpmModel)'>\n  <backend type='emulator' version='\(tpmVersion)'/>\n</tpm>"
         case .filesystem:
-            return "<filesystem type='mount'>\n  <driver type='virtiofs'/>\n  <source dir='\(fsSource)'/>\n  <target dir='\(fsTarget)'/>\n</filesystem>"
-        case .rng, .smartcard, .memballoon:
+            return DeviceBuilder.filesystem(source: fsSource, target: fsTarget)
+        case .rng, .memballoon:
             return DeviceBuilder.defaultXML(for: kindFor(category)) ?? "<memballoon model='virtio'/>"
         }
     }
@@ -321,7 +360,6 @@ struct AddHardwareSheet: View {
     private func kindFor(_ c: Category) -> DeviceKind {
         switch c {
         case .rng: return .rng
-        case .smartcard: return .smartcard
         case .memballoon: return .memballoon
         default: return .other(c.rawValue)
         }

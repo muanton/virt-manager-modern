@@ -28,6 +28,15 @@ public enum DeviceKind: Equatable, Sendable {
         case .watchdog: return "Watchdog"
         case .filesystem: return "Filesystem"
         case .smartcard: return "Smartcard"
+        case .other("redirdev"): return "USB Redirector"
+        case .other("audio"): return "Audio Backend"
+        case .other("panic"): return "Panic Notifier"
+        case .other("iommu"): return "IOMMU"
+        case .other("vsock"): return "VSOCK"
+        case .other("shmem"): return "Shared Memory"
+        case .other("hub"): return "USB Hub"
+        case .other("parallel"): return "Parallel Port"
+        case .other("lease"): return "Lease"
         case .other(let n): return n.capitalized
         }
     }
@@ -51,6 +60,8 @@ public enum DeviceKind: Equatable, Sendable {
         case .watchdog: return "timer"
         case .filesystem: return "folder"
         case .smartcard: return "creditcard"
+        case .other("redirdev"), .other("hub"): return "cable.connector.horizontal"
+        case .other("audio"): return "waveform"
         case .other: return "puzzlepiece"
         }
     }
@@ -112,11 +123,14 @@ public struct Device: Identifiable, Sendable {
 /// Builds well-formed `<device>` XML fragments for Add Hardware and the typed
 /// editors. Pure functions — also covered by unit tests.
 public enum DeviceBuilder {
+    /// Disk on a file or, for `/dev/…` paths (LVM / disk-pool volumes), a
+    /// host block device.
     public static func disk(path: String, format: String, bus: String,
                             target: String, readOnly: Bool) -> String {
-        var s = "<disk type='file' device='disk'>\n"
+        let block = DomainConfig.isBlockPath(path)
+        var s = "<disk type='\(block ? "block" : "file")' device='disk'>\n"
         s += "  <driver name='qemu' type='\(esc(format))'/>\n"
-        s += "  <source file='\(esc(path))'/>\n"
+        s += "  <source \(block ? "dev" : "file")='\(esc(path))'/>\n"
         s += "  <target dev='\(esc(target))' bus='\(esc(bus))'/>\n"
         if readOnly { s += "  <readonly/>\n" }
         s += "</disk>"
@@ -142,6 +156,24 @@ public enum DeviceBuilder {
         if let mac, !mac.isEmpty { s += "  <mac address='\(esc(mac))'/>\n" }
         s += "</interface>"
         return s
+    }
+
+    /// QEMU `<driver type>` for a storage volume: its own format when that is
+    /// a disk-image format, raw for host block devices, else nil (unknown —
+    /// caller keeps its default).
+    public static func imageFormat(volumeFormat: String?, path: String) -> String? {
+        let known: Set<String> = ["raw", "qcow2", "qed", "vmdk", "vpc", "vdi", "vhdx"]
+        if let f = volumeFormat?.lowercased(), known.contains(f) { return f }
+        if DomainConfig.isBlockPath(path) { return "raw" }
+        let ext = (path as NSString).pathExtension.lowercased()
+        return known.contains(ext) ? ext : nil
+    }
+
+    /// virtiofs share of a host directory (the domain also needs shared
+    /// memory — `DomainConfig.appendDeviceXML` adds it).
+    public static func filesystem(source: String, target: String) -> String {
+        "<filesystem type='mount' accessmode='passthrough'>\n  <driver type='virtiofs'/>\n"
+            + "  <source dir='\(esc(source))'/>\n  <target dir='\(esc(target))'/>\n</filesystem>"
     }
 
     /// SPICE agent channel (clipboard, resolution, etc.).
@@ -184,9 +216,9 @@ public enum DeviceBuilder {
         case .watchdog:   return "<watchdog model='i6300esb' action='reset'/>"
         case .rng:        return "<rng model='virtio'>\n  <backend model='random'>/dev/urandom</backend>\n</rng>"
         case .tpm:        return "<tpm model='tpm-tis'>\n  <backend type='emulator' version='2.0'/>\n</tpm>"
-        case .memballoon: return "<memballoon model='virtio'/>"
+        case .memballoon: return "<memballoon model='virtio'>\n  <stats period='5'/>\n</memballoon>"
         case .smartcard:  return "<smartcard mode='passthrough' type='spicevmc'/>"
-        case .filesystem: return "<filesystem type='mount'>\n  <driver type='virtiofs'/>\n  <source dir='/'/>\n  <target dir='mount0'/>\n</filesystem>"
+        case .filesystem: return filesystem(source: "/", target: "mount0")
         case .disk, .cdrom, .hostdev, .other: return nil
         }
     }

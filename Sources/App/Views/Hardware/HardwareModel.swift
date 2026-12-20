@@ -50,8 +50,9 @@ final class HardwareModel: ObservableObject {
     func setInterfaceSource(_ id: String, type: String, source: String) {
         config?.setInterfaceSource(deviceID: id, type: type, source: source); touched()
     }
-    func setDiskSource(_ id: String, path: String) {
-        config?.setDiskSource(deviceID: id, path: path); touched()
+    /// `format` is the picked storage volume's format, so `<driver type>` matches it.
+    func setDiskSource(_ id: String, path: String, format: String? = nil) {
+        config?.setDiskSource(deviceID: id, path: path, format: format); touched()
     }
 
     var isLoaded: Bool { config != nil }
@@ -61,6 +62,7 @@ final class HardwareModel: ObservableObject {
         do {
             let xml = try await session.editingDomainXML(uuid: uuid)
             config = try DomainConfig(xml: xml)
+            loadedFirmwareIsEFI = config?.firmwareIsEFI
             devices = config?.deviceList() ?? []
             dirty = false
             loadError = nil
@@ -127,11 +129,11 @@ final class HardwareModel: ObservableObject {
 
     /// Writes the running configuration to the saved definition (survives reboot).
     func syncSavedFromLive() async {
-        guard let liveXML else { return }
+        guard liveXML != nil else { return }
         applying = true
         defer { applying = false }
         do {
-            _ = try await session.defineXML(liveXML)
+            try await session.saveLiveAsPersistent(uuid: uuid)
             session.clearConfigDrift(uuid: uuid)
             applyMessage = "Saved configuration updated from the running VM."
             await refreshConfigSyncState()
@@ -163,11 +165,19 @@ final class HardwareModel: ObservableObject {
 
     var isRunning: Bool { session.domain(uuid: uuid)?.isActive == true }
 
-    static func isHotpluggable(_ kind: DeviceKind) -> Bool {
+    /// Whether libvirt/QEMU can hot-(un)plug this device on a running guest.
+    /// CD-ROMs never can (media changes go through update-device instead), and
+    /// disks only on buses with hotplug: virtio, SCSI, USB — not SATA/IDE.
+    static func isHotpluggable(kind: DeviceKind, diskBus: String?) -> Bool {
         switch kind {
-        case .disk, .cdrom, .interface, .hostdev: return true
+        case .disk: return ["virtio", "scsi", "usb"].contains(diskBus ?? "")
+        case .interface, .hostdev: return true
         default: return false
         }
+    }
+
+    func isHotpluggable(_ device: Device) -> Bool {
+        Self.isHotpluggable(kind: device.kind, diskBus: disk(id: device.id)?.bus)
     }
 
     func attachDeviceLive(xml: String) async -> Bool {
@@ -204,7 +214,9 @@ final class HardwareModel: ObservableObject {
         defer { applying = false }
         do {
             try await session.setVcpusLive(uuid: uuid, count: count)
-            await load()
+            // Reloading would discard other staged edits; the working copy
+            // already holds this count.
+            if !dirty { await load() }
             applyMessage = "vCPU count changed on the running VM."
         } catch {
             applyMessage = error.localizedDescription
@@ -216,7 +228,7 @@ final class HardwareModel: ObservableObject {
         defer { applying = false }
         do {
             try await session.setMemoryLive(uuid: uuid, kib: UInt64(max(0, currentMiB) * 1024))
-            await load()
+            if !dirty { await load() }
             applyMessage = "Memory changed on the running VM."
         } catch {
             applyMessage = error.localizedDescription
@@ -232,7 +244,14 @@ final class HardwareModel: ObservableObject {
         applying = true
         defer { applying = false }
         do {
-            try await session.ejectCDROM(uuid: uuid, deviceID: id)
+            // `id` is positional in the saved definition; the running one can
+            // order disks differently, so resolve the drive by its target.
+            var liveID = id
+            if isRunning, let target = config?.disk(id: id)?.target {
+                let liveXML = try await session.domainXML(uuid: uuid)
+                liveID = try DomainConfig(xml: liveXML).diskDeviceID(forTarget: target) ?? id
+            }
+            try await session.ejectCDROM(uuid: uuid, deviceID: liveID)
             config?.clearDiskSource(deviceID: id)
             devices = config?.deviceList() ?? []
             applyMessage = "Media ejected."
@@ -247,7 +266,10 @@ final class HardwareModel: ObservableObject {
         applyMessage = nil
     }
 
-    func setCPU(_ count: Int) { config?.vcpu = count; touched() }
+    func setCPU(_ count: Int) {
+        guard count != config?.vcpu || count != config?.vcpuCurrent else { return }
+        config?.vcpu = count; touched()
+    }
 
     func setMemory(currentMiB: Double, maxMiB: Double) {
         config?.currentMemoryKiB = UInt64(max(0, currentMiB)) * 1024
@@ -281,7 +303,8 @@ final class HardwareModel: ObservableObject {
     func deviceXML(id: String) -> String? { config?.deviceXML(id: id) }
     func nextTargetDev(bus: String) -> String { config?.nextTargetDev(bus: bus) ?? "vdb" }
 
-    var vcpu: Int { config?.vcpu ?? 1 }
+    /// vCPUs the guest boots with (libvirt's `current`, else the maximum).
+    var vcpu: Int { config?.vcpuCurrent ?? 1 }
     var currentMemoryMiB: Double { Double(config?.currentMemoryKiB ?? 0) / 1024 }
     var maxMemoryMiB: Double { Double(config?.memoryKiB ?? 0) / 1024 }
     var bootDevices: [String] { config?.bootDevices ?? [] }
@@ -301,7 +324,13 @@ final class HardwareModel: ObservableObject {
     func setFirmware(efi: Bool) { config?.setFirmware(efi: efi); touched() }
     /// Firmware is always editable, but switching it on a VM that already has an OS
     /// disk will almost certainly stop the guest booting — surface that as a warning.
-    var firmwareChangeRisky: Bool { config?.hasInstalledDisk ?? false }
+    /// Only once the user actually picks different firmware — the warning used
+    /// to sit permanently under every installed VM.
+    var firmwareChangeRisky: Bool {
+        guard let config, let loaded = loadedFirmwareIsEFI else { return false }
+        return config.firmwareIsEFI != loaded && config.hasInstalledDisk
+    }
+    private var loadedFirmwareIsEFI: Bool?
     var emulator: String { config?.emulator ?? "" }
     var firmwareLabel: String { config?.firmwareLabel ?? "" }
 
@@ -311,12 +340,22 @@ final class HardwareModel: ObservableObject {
     }
 
     var cpuMode: String { config?.cpuMode ?? "" }
-    func setCPUMode(_ m: String) { config?.cpuMode = m; touched() }
+    func setCPUMode(_ m: String) {
+        guard m != config?.cpuMode else { return }
+        config?.cpuMode = m; touched()
+    }
     var cpuModelName: String { config?.cpuModelName ?? "" }
     func setCPUModel(_ m: String) { config?.cpuModelName = m; touched() }
     var cpuTopology: (sockets: Int, cores: Int, threads: Int)? { config?.cpuTopology }
+    /// libvirt requires sockets × cores × threads == the vCPU count, so an
+    /// explicit topology also sets the count.
     func setCPUTopology(_ t: (sockets: Int, cores: Int, threads: Int)?) {
-        config?.cpuTopology = t; touched()
+        let cur = config?.cpuTopology
+        if let t, let cur, cur == t, t.sockets * t.cores * t.threads == config?.vcpu { return }
+        if t == nil, cur == nil { return }
+        config?.cpuTopology = t
+        if let t { config?.vcpu = t.sockets * t.cores * t.threads }
+        touched()
     }
 
     var bootMenu: Bool { config?.bootMenu ?? false }

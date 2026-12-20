@@ -1,11 +1,12 @@
 # Roadmap — libvirt capability coverage
 
 How the app's feature set maps onto what libvirt offers for **remote** management
-(libvirt 12.4, qemu+ssh transport). ✅ done · 🔨 planned (phase) · ⬜ not planned.
+(libvirt 12.4 client; qemu+ssh, qemu+tls or qemu+tcp transports). ✅ done · 🔨 planned (phase) · ⬜ not planned.
 
 | Area | libvirt capability | Status |
 |---|---|---|
-| Connections (qemu+ssh, test driver) | `virConnectOpen` | ✅ |
+| Connections (qemu+ssh / +tls / +tcp, system or session, test driver) | `virConnectOpen` | ✅ |
+| Local `qemu:///`, Xen/LXC/bhyve, libssh transports | — | ⬜ N/A on macOS (no local hypervisor; remote-only client build) |
 | VM list + live state | `virConnectListAllDomains`, `virDomainGetState` | ✅ (event-driven list) |
 | VM search / filter | client-side filter | ✅ |
 | Lifecycle (start/shutdown/reboot/destroy/pause) | `virDomain*` | ✅ |
@@ -33,13 +34,16 @@ How the app's feature set maps onto what libvirt offers for **remote** managemen
 | Virtual network manager (define/start/stop, XML editor) | `virNetwork*` | ✅ |
 | Host dashboard (node info, VM counts, libvirt version) | `virNodeGetInfo`, `virConnectGetLibVersion` | ✅ |
 | Host memory live stats | `virNodeGetMemoryStats` | ✅ |
-| Keyboard shortcuts (lifecycle) | — | ✅ |
+| Keyboard shortcuts + Virtual Machine menu (lifecycle) | SwiftUI `Commands` | ✅ |
+| Send Key (Ctrl+Alt+Del, Ctrl+Alt+Fn, SysRq, …) | `virDomainSendKey` | ✅ |
+| Guest-reported memory (balloon stats) | `virDomainSetMemoryStatsPeriod` + `balloon.usable` | ✅ |
 | CI (swift test + app build) | — | ✅ |
 | Volume resize / wipe | `virStorageVolResize`, `virStorageVolWipe` | ✅ |
 | VM screenshot | `virDomainScreenshot` | ✅ (Overview tab) |
 | App preferences (clipboard, default tab) | — | ✅ |
 | VNC clipboard redirection | RoyalVNCKit | ✅ |
-| SPICE audio (playback + mic) | spice-gtk playback/record channels | ✅ |
+| SPICE audio playback | spice-gtk playback channel → CoreAudio `AudioQueue` | ✅ |
+| SPICE microphone (record channel) | spice-gtk record channel | ⬜ needs mic entitlement + consent prompt |
 | Block / disk I/O stats (Overview) | `virConnectGetAllDomainStats` | ✅ |
 | Network I/O stats (Overview) | `virConnectGetAllDomainStats` | ✅ |
 | Per-device disk & NIC I/O (Overview) | `VIR_DOMAIN_STATS_BLOCK` / `INTERFACE` | ✅ |

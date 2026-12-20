@@ -31,26 +31,30 @@ public final class SerialConsoleHandle: @unchecked Sendable {
             if n > 0 {
                 onData(Data(bytes: buf, count: Int(n)))
             } else if n == 0 {
-                finish(error: nil)
+                finish(error: nil, endOfStream: true)
                 return
             } else {
                 lock.lock(); let wasClosed = closed; lock.unlock()
                 finish(error: wasClosed ? nil : LibvirtError.lastError(
-                    fallback: "Console stream error").message)
+                    fallback: "Console stream error").message, endOfStream: false)
                 return
             }
         }
     }
 
-    /// Only ever runs on the receive thread — the single owner of the free.
+    /// Frees the stream exactly once. Runs on the receive thread, under the
+    /// same lock as `send`/`close`, and marks the handle closed — previously a
+    /// guest-side close (VM shutdown, another client forcing the console) freed
+    /// the stream and the next keystroke or tab switch used it after free.
     private var finished = false
-    private func finish(error: String?) {
+    private func finish(error: String?, endOfStream: Bool) {
         lock.lock()
-        let alreadyFinished = finished
+        guard !finished else { lock.unlock(); return }
         finished = true
-        lock.unlock()
-        guard !alreadyFinished else { return }
+        closed = true
+        if endOfStream { _ = virStreamFinish(stream) }
         virStreamFree(stream)
+        lock.unlock()
         onClose(error)
     }
 
@@ -58,11 +62,12 @@ public final class SerialConsoleHandle: @unchecked Sendable {
     public func send(_ data: Data) {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed else { return }
+        guard !closed, !finished else { return }
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
             var off = 0
             while off < raw.count {
-                let n = virStreamSend(stream, raw.baseAddress!.advanced(by: off)
+                let n = virStreamSend(stream, base.advanced(by: off)
                     .assumingMemoryBound(to: CChar.self), raw.count - off)
                 if n <= 0 { return }
                 off += Int(n)
@@ -74,10 +79,10 @@ public final class SerialConsoleHandle: @unchecked Sendable {
     /// thread (the stream's single owner) frees it and reports the close.
     public func close() {
         lock.lock()
-        let wasClosed = closed
+        defer { lock.unlock() }
+        guard !closed, !finished else { return }
         closed = true
-        lock.unlock()
-        if !wasClosed { virStreamAbort(stream) }
+        virStreamAbort(stream)
     }
 
     deinit { close() }

@@ -23,18 +23,20 @@ public struct NewVMSpec: Sendable {
     public var vcpus: Int
     public var install: Install
     public var diskPath: String?          // target/imported disk
+    public var diskFormat: String         // qcow2 | raw … (the volume's real format)
     public var networkSource: String      // "network-name" or "bridge:br0"
     public var graphics: Graphics
 
     public init(name: String = "", os: GuestOS = .defaultOS(in: .linux),
                 firmware: Firmware = .uefi,
                 memoryMiB: Int = 2048, vcpus: Int = 2, install: Install = .none,
-                diskPath: String? = nil, networkSource: String = "default",
-                graphics: Graphics = .spice) {
+                diskPath: String? = nil, diskFormat: String = "qcow2",
+                networkSource: String = "default", graphics: Graphics = .spice) {
         self.name = name; self.os = os
         self.firmware = os.requiresUEFI ? .uefi : firmware
         self.memoryMiB = memoryMiB; self.vcpus = vcpus; self.install = install
-        self.diskPath = diskPath; self.networkSource = networkSource; self.graphics = graphics
+        self.diskPath = diskPath; self.diskFormat = diskFormat
+        self.networkSource = networkSource; self.graphics = graphics
     }
 
     var diskBus: String { os.diskBus }
@@ -59,10 +61,12 @@ public enum DomainTemplate {
         let diskDev = spec.diskBus == "virtio" ? "vda" : "sda"
         if let path = spec.diskPath, !path.isEmpty {
             let order = spec.isISO ? 2 : 1
+            // LVM / disk-pool volumes are host block devices, not files.
+            let block = DomainConfig.isBlockPath(path)
             disks += """
-                <disk type='file' device='disk'>
-                  <driver name='qemu' type='qcow2'/>
-                  <source file='\(esc(path))'/>
+                <disk type='\(block ? "block" : "file")' device='disk'>
+                  <driver name='qemu' type='\(esc(spec.diskFormat))' discard='unmap'/>
+                  <source \(block ? "dev" : "file")='\(esc(path))'/>
                   <target dev='\(diskDev)' bus='\(spec.diskBus)'/>
                   <boot order='\(order)'/>
                 </disk>
@@ -96,6 +100,19 @@ public enum DomainTemplate {
         let gfx = spec.graphics == .spice
             ? "<graphics type='spice' autoport='yes' listen='127.0.0.1'><gl enable='no'/></graphics>"
             : "<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>"
+        // The SPICE agent channel only does anything with a SPICE display.
+        let spiceChannel = spec.graphics == .spice ? """
+
+            <channel type='spicevmc'>
+              <target type='virtio' name='com.redhat.spice.0'/>
+            </channel>
+        """ : ""
+        // One socket with N cores: without a topology libvirt presents N
+        // sockets, and Windows client editions only use two of them.
+        // host-passthrough needs KVM; under plain QEMU (TCG) keep the default model.
+        let vcpus = max(1, spec.vcpus)
+        let cpuMode = domainType == "kvm" ? " mode='host-passthrough'" : ""
+        let cpu = "<cpu\(cpuMode)><topology sockets='1' cores='\(vcpus)' threads='1'/></cpu>"
 
         // Windows runs noticeably better with Hyper-V enlightenments and the
         // hypervclock timer — same tuning virt-manager applies from osinfo-db.
@@ -122,10 +139,10 @@ public enum DomainTemplate {
           <uuid>\(uuid)</uuid>
           <memory unit='KiB'>\(memKiB)</memory>
           <currentMemory unit='KiB'>\(memKiB)</currentMemory>
-          <vcpu>\(spec.vcpus)</vcpu>
+          <vcpu>\(vcpus)</vcpu>
           \(osBlock)
           <features><acpi/><apic/>\(hypervFeatures)</features>
-          <cpu mode='host-passthrough'/>
+          \(cpu)
           <clock offset='\(spec.clockOffset)'>
             <timer name='rtc' tickpolicy='catchup'/>
             <timer name='pit' tickpolicy='delay'/>
@@ -141,10 +158,7 @@ public enum DomainTemplate {
           <devices>
             <emulator>\(esc(emulator))</emulator>
             \(disks)\(net)
-            <controller type='usb' model='qemu-xhci'/>
-            <channel type='spicevmc'>
-              <target type='virtio' name='com.redhat.spice.0'/>
-            </channel>
+            <controller type='usb' model='qemu-xhci'/>\(spiceChannel)
             <channel type='unix'>
               <target type='virtio' name='org.qemu.guest_agent.0'/>
             </channel>
@@ -156,7 +170,9 @@ public enum DomainTemplate {
             <rng model='virtio'>
               <backend model='random'>/dev/urandom</backend>
             </rng>
-            <memballoon model='virtio'/>
+            <memballoon model='virtio'>
+              <stats period='5'/>
+            </memballoon>
           </devices>
         </domain>
         """

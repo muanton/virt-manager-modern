@@ -85,9 +85,10 @@ public enum DeviceSchema {
                 .init("port", "Port", .attr("port"), .autoPort),
                 .init("passwd", "Password", .attr("passwd"), .text(placeholder: "none")),
                 // SPICE GL is local-only — a VM with gl=yes won't start while the
-                // display listens on a TCP port (which the remote console needs).
+                // display listens on a TCP port, which the remote console always
+                // uses — so "On" isn't offered (an existing value still shows).
                 .init("gl", "OpenGL", .childAttr(child: "gl", attr: "enable"),
-                      .menu([.init("", "default"), .init("yes", "On (local only)"), .init("no", "Off")])),
+                      .menu([.init("", "default"), .init("no", "Off")])),
             ]
         case .video:
             return [
@@ -125,7 +126,7 @@ public enum DeviceSchema {
         case .tpm:
             return [
                 .init("model", "Model", .attr("model"),
-                      .menu([.init("tpm-tis", "TIS"), .init("tpm-crb", "CRB"), .init("tpm-spapr", "SPAPR")])),
+                      .menu([.init("tpm-tis", "TIS"), .init("tpm-crb", "CRB")])),
                 .init("type", "Backend", .childAttr(child: "backend", attr: "type"),
                       .menu([.init("emulator", "Emulated"), .init("passthrough", "Passthrough")])),
                 .init("version", "Version", .childAttr(child: "backend", attr: "version"),
@@ -142,7 +143,7 @@ public enum DeviceSchema {
         case .watchdog:
             return [
                 .init("model", "Model", .attr("model"),
-                      .menu([.init("i6300esb"), .init("ib700"), .init("diag288")])),
+                      .menu([.init("i6300esb"), .init("ib700")])),
                 .init("action", "Action", .attr("action"),
                       .menu([.init("reset"), .init("poweroff"), .init("shutdown"),
                              .init("pause"), .init("dump"), .init("none")])),
@@ -150,7 +151,7 @@ public enum DeviceSchema {
         case .filesystem:
             return [
                 .init("driver", "Driver", .childAttr(child: "driver", attr: "type"),
-                      .menu([.init("virtiofs"), .init("virtio-9p", "virtio-9p")])),
+                      .menu([.init("virtiofs"), .init("path", "virtio-9p")])),
                 .init("source", "Source Path", .childAttr(child: "source", attr: "dir"),
                       .text(placeholder: "/host/path")),
                 .init("target", "Target", .childAttr(child: "target", attr: "dir"),
@@ -173,16 +174,15 @@ public enum DeviceSchema {
     }
 
     // Option lists
-    static let diskBuses = ["virtio", "sata", "scsi", "usb", "ide", "nvme"].map { MenuOption($0) }
+    static let diskBuses = ["virtio", "sata", "scsi", "usb", "ide"].map { MenuOption($0) }
     static let nicModels = ["virtio", "e1000", "e1000e", "rtl8139"].map { MenuOption($0) }
     static let videoModels = ["virtio", "qxl", "vga", "bochs", "ramfb", "none"].map { MenuOption($0) }
     static let cacheModes = [MenuOption(""), MenuOption("none"), MenuOption("writeback"),
                              MenuOption("writethrough"), MenuOption("directsync"), MenuOption("unsafe")]
     static let charTypes = [MenuOption("pty", "PTY"), MenuOption("unix", "UNIX socket"),
                             MenuOption("file", "File"), MenuOption("tcp", "TCP"),
-                            MenuOption("spicevmc", "SPICE Agent"), MenuOption("spiceport", "SPICE Port")]
+                            MenuOption("spicevmc", "SPICE Agent")]
     static let channelTargets = [MenuOption("", "—"),
                                  MenuOption("com.redhat.spice.0", "SPICE"),
-                                 MenuOption("org.qemu.guest_agent.0", "QEMU Guest Agent"),
-                                 MenuOption("org.spice-space.webdav.0", "WebDAV")]
+                                 MenuOption("org.qemu.guest_agent.0", "QEMU Guest Agent")]
 }

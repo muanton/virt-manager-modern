@@ -26,6 +26,10 @@ struct ConsoleTab: View {
     @State private var glSwitchResult: String?
     @State private var connectedForDomainID: Int32 = -2
     @State private var monitorPickerID = ""
+    /// Set when the console can't be reached at all (e.g. a TLS connection to
+    /// a VM whose graphics listen only on the host's loopback).
+    @State private var consoleError: String?
+    @State private var sendKeyError: String?
     @StateObject private var detach = ConsoleDetachController()
 
     var body: some View {
@@ -55,11 +59,36 @@ struct ConsoleTab: View {
         }
         .task(id: taskKey) { await prepare() }
         .onDisappear { detach.reattach() }
+        .onChange(of: preferences.spiceAudioEnabled) { _, on in spice.setAudioEnabled(on) }
+        .onChange(of: vnc.framebufferView) { _, newView in
+            if detach.isDetached, let newView { detach.replaceConsoleView(with: newView) }
+        }
         .toolbar { consoleToolbar }
+        .alert("Couldn't Send Key", isPresented: Binding(
+            get: { sendKeyError != nil }, set: { if !$0 { sendKeyError = nil } })) {
+            Button("OK", role: .cancel) { sendKeyError = nil }
+        } message: { Text(sendKeyError ?? "") }
+    }
+
+    private func sendKey(_ combo: GuestKeyCombo) {
+        Task {
+            do { try await session.sendKey(uuid: domain.uuid, combo: combo) }
+            catch { sendKeyError = error.localizedDescription }
+        }
     }
 
     @ToolbarContentBuilder
     private var consoleToolbar: some ToolbarContent {
+        if domain.state.isActive, consoleConnected {
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    SendKeyItems { sendKey($0) }
+                } label: {
+                    Label("Send Key", systemImage: "keyboard")
+                }
+                .help("Send a key combination macOS would intercept (Ctrl+Alt+Del, Ctrl+Alt+F2…)")
+            }
+        }
         if consoleConnected, !showSerial {
             ToolbarItemGroup(placement: .automatic) {
                 if spice.status == .connected, spice.monitors.count > 1 {
@@ -178,7 +207,8 @@ struct ConsoleTab: View {
         switching = true
         defer { switching = false }
         do {
-            let xml = try await session.domainXML(uuid: domain.uuid)
+            // Edit the saved definition — the live XML carries runtime-only state.
+            let xml = try await session.editingDomainXML(uuid: domain.uuid)
             let cfg = try DomainConfig(xml: xml)
             guard let newXML = cfg.xmlDisablingGraphicsGl() else {
                 glSwitchResult = "Couldn't read the VM's graphics configuration."
@@ -196,7 +226,8 @@ struct ConsoleTab: View {
         switching = true
         defer { switching = false }
         do {
-            let xml = try await session.domainXML(uuid: domain.uuid)
+            // Edit the saved definition — the live XML carries runtime-only state.
+            let xml = try await session.editingDomainXML(uuid: domain.uuid)
             let cfg = try DomainConfig(xml: xml)
             guard let newXML = cfg.xmlSwitchingVideoToVirtio() else {
                 switchResult = "Couldn't read the VM's video configuration."
@@ -230,6 +261,8 @@ struct ConsoleTab: View {
         } else if detach.isDetached {
             ContentUnavailableView("Console Detached", systemImage: "rectangle.on.rectangle",
                 description: Text("The display is open in a separate window. Click Reattach to bring it back here."))
+        } else if let consoleError {
+            failure(consoleError)
         } else if spiceActive {
             spiceContent
         } else if vncActive {
@@ -255,7 +288,8 @@ struct ConsoleTab: View {
         case .tunneling: overlay("Opening SSH tunnel…")
         case .connecting: overlay("Connecting…")
         case .failed(let m): failure(m)
-        case .idle, .disconnected: overlay("Starting…")
+        case .disconnected: failure("The VNC server closed the connection.")
+        case .idle: overlay("Starting…")
         }
     }
 
@@ -268,7 +302,8 @@ struct ConsoleTab: View {
         case .tunneling: overlay("Opening SSH tunnel…")
         case .connecting: overlay("Negotiating SPICE…")
         case .failed(let m): failure(m)
-        case .idle, .disconnected: overlay("Starting…")
+        case .disconnected: failure("The SPICE server closed the connection.")
+        case .idle: overlay("Starting…")
         }
     }
 
@@ -303,7 +338,7 @@ struct ConsoleTab: View {
             Text("Console connection failed").font(.headline)
             Text(msg).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
-            Button("Retry") { Task { await prepare(force: true) } }
+            Button("Retry") { consoleError = nil; Task { await prepare(force: true) } }
                 .buttonStyle(.borderedProminent)
         }
         .padding()
@@ -344,10 +379,26 @@ struct ConsoleTab: View {
         vnc.stop(); spice.stop()
         connectedForDomainID = domain.domainID
 
+        consoleError = nil
         guard let g, let port = g.port, port > 0 else { return }
         VMMLog.console.info("Opening \(g.kind.rawValue, privacy: .public) console for \(self.domain.name, privacy: .public)")
         let listen = g.listen ?? "127.0.0.1"
-        let remoteHost = (listen == "0.0.0.0" || listen == "::") ? "127.0.0.1" : listen
+        let wildcard = listen == "0.0.0.0" || listen == "::"
+        let loopback = listen.hasPrefix("127.") || listen == "::1" || listen == "localhost"
+        let remoteHost: String
+        if session.config.sshHost != nil {
+            // Tunnelled: addresses are resolved on the libvirt host.
+            remoteHost = wildcard ? "127.0.0.1" : listen
+        } else if loopback {
+            consoleError = "This VM's \(g.kind.rawValue.uppercased()) display only listens on the "
+                + "host's loopback, which can't be reached over a TLS/TCP connection. Connect over "
+                + "SSH to view it, or make the graphics device listen on a network address."
+            return
+        } else {
+            // No SSH tunnel (TLS/TCP): connect straight to the host. A wildcard
+            // listen means "the host itself" — not 127.0.0.1 on this Mac.
+            remoteHost = wildcard ? (session.config.effectiveHost ?? listen) : listen
+        }
         let target = ConsoleTarget(
             sshHost: session.config.sshHost,
             sshUser: session.config.sshUser,
@@ -368,13 +419,24 @@ struct ConsoleTab: View {
     }
 }
 
+/// Re-applies the console view's scaling whenever Auto Layout resizes it.
+/// RoyalVNCKit only re-picks its gravity in its `frame` setter, which layout
+/// bypasses — so without this a VNC console kept the scale mode it had when
+/// first shown (clipped or tiny after the window was resized).
+private final class ConsoleContainerView: NSView {
+    override func layout() {
+        super.layout()
+        subviews.forEach(refreshConsoleViewAfterResize)
+    }
+}
+
 /// Hosts a console NSView pinned to fill a container, so the (scaled-to-fit)
 /// display never drives SwiftUI layout. The view scales the framebuffer itself.
 private struct ConsoleNSView: NSViewRepresentable {
     let nsView: NSView
 
     func makeNSView(context: Context) -> NSView {
-        let container = NSView()
+        let container = ConsoleContainerView()
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.black.cgColor
         pin(nsView, in: container)

@@ -15,10 +15,13 @@ public enum DomainConfigDiff {
         let saved = try DomainConfig(xml: savedXML)
         var out: [DomainConfigChange] = []
 
-        if live.vcpu != saved.vcpu {
+        // Compare the vCPUs the guest actually has (`current`), not the maximum:
+        // live hotplug changes `current`, and a max-only difference can't be
+        // reverted on a running guest anyway.
+        if live.vcpuCurrent != saved.vcpuCurrent {
             out.append(.init(label: "vCPUs",
-                             liveValue: String(live.vcpu),
-                             savedValue: String(saved.vcpu)))
+                             liveValue: String(live.vcpuCurrent),
+                             savedValue: String(saved.vcpuCurrent)))
         }
         if live.memoryKiB != saved.memoryKiB {
             out.append(.init(label: "Maximum memory",

@@ -46,8 +46,9 @@ storage handled natively.
   browser** — reachable even on a private libvirt network.
 - Quality-of-life extras virt-manager lacks: **ISO upload from your Mac** over
   libvirt streams (no scp), guest IPs with one-click copy, live CPU/memory
-  stats in the VM list, VM search/filter, keyboard shortcuts for lifecycle
-  actions, guard rails in hardware editing (controllers in use can't be
+  stats in the VM list (guest-reported memory via the balloon driver), VM
+  search/filter, a native **Virtual Machine menu** with keyboard shortcuts for
+  lifecycle actions and **Send Key** (Ctrl+Alt+Del, Ctrl+Alt+F1…F12, …), guard rails in hardware editing (controllers in use can't be
   removed, duplicate singletons can't be added), automatic installer ISO eject
   on power actions, host dashboard with live memory stats, storage/network
   managers, managed save, and VM screenshots.
@@ -73,8 +74,14 @@ a 20-year-old C virtualization API, with its own reproducible toolchain.
 
 ## Features
 
-- **Connections** to remote libvirt over `qemu+ssh://` (SSH keys / ssh-agent),
-  managed in a virt-manager-style add/edit dialog with autoconnect.
+- **Connections** to remote libvirt hosts over **SSH** (`qemu+ssh://`, keys /
+  ssh-agent / `~/.ssh/config`), **TLS** (`qemu+tls://`, client certificates in
+  `~/.pki/libvirt`) or plain **TCP**, system or user session, managed in an
+  add/edit dialog with autoconnect. Failed connections explain the likely cause
+  (unknown host key, key passphrase not in the agent, refused, …) with
+  **Open in Terminal** to fix it interactively. Local (`qemu:///system`),
+  Xen/LXC/bhyve and libssh transports are not offered: there is no local
+  hypervisor on macOS and the bundled client only speaks the remote driver.
 - **VM list** in a native sidebar with live status, plus full lifecycle:
   start, graceful shutdown, reboot, force off, pause/resume, **managed save**
   (hibernate to disk with Restore on next start).
@@ -95,10 +102,15 @@ a 20-year-old C virtualization API, with its own reproducible toolchain.
 - **Delete VM** flow with per-file storage cleanup checkboxes, force-off for
   running VMs, and full metadata cleanup (UEFI NVRAM, managed save, snapshots).
 - **SPICE and VNC consoles**, both tunnelled automatically over SSH and
-  rendered natively (no GTK). Detach to a separate window with fullscreen.
-  **Clipboard sharing** for SPICE (UTF-8) and VNC (RoyalVNCKit redirection),
-  **SPICE audio**, and a **multi-monitor picker** when the guest exposes more
-  than one display — all toggled in **Settings** (⌘,). The Console tab picks the right
+  rendered natively (no GTK) at 1 point per guest pixel on Retina, scaled down
+  only when the window is smaller. Detach to a separate window with fullscreen.
+  **Clipboard sharing** for SPICE (UTF-8, incl. non-ASCII) and VNC (RoyalVNCKit
+  redirection), **SPICE audio playback through CoreAudio**, a **multi-monitor
+  picker** when the guest exposes more than one display, and a **Send Key** menu
+  for combinations macOS keeps for itself — toggles in **Settings** (⌘,).
+  Mac keyboards map correctly (arrows/Home/End, right-hand modifiers, ISO §/`
+  and JIS keys), trackpad scrolling is smoothed, and modifiers are released
+  when the console loses focus. The Console tab picks the right
   protocol from the VM's `<graphics>` device — and falls back to a real **serial
   console** (terminal emulator over `virDomainOpenConsole`) for headless VMs.
   CD-ROM media can be ejected live; power actions auto-eject installers so they
@@ -126,8 +138,8 @@ a 20-year-old C virtualization API, with its own reproducible toolchain.
   straight into a host storage pool (libvirt streams — no scp).
 - **Live hotplug**: attach disks/NICs/USB devices to running VMs, detach them
   live, and resize vCPUs/memory without a restart.
-- **Preferences** (⌘,): default detail tab, SPICE/VNC clipboard, and SPICE
-  audio toggles.
+- **Preferences** (⌘,): default detail tab, SPICE/VNC clipboard, SPICE
+  audio, and guest memory statistics.
 
 ## Requirements
 
@@ -188,8 +200,9 @@ into the bundle on `make app`; bump with `make bump-patch` / `bump-minor` /
 ## Status & limitations
 
 - VNC and SPICE consoles (scaled-to-fit, full keyboard/mouse, detach window).
-  Clipboard for both protocols (Settings to disable). SPICE audio and
-  multi-monitor display selection are supported; no RDP yet.
+  Clipboard for both protocols (Settings to disable). SPICE audio playback and
+  multi-monitor display selection are supported; there is **no microphone
+  input** (the record channel would need a microphone entitlement) and no RDP.
 - virtio-gpu **GL scanout** (`<gl enable='yes'>` on the graphics device) cannot
   render in the native console over a remote SPICE tunnel (no EGL/DMA-BUF on
   macOS). The Console tab warns and offers one-click disable; new VMs default to

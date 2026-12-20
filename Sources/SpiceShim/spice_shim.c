@@ -1,8 +1,9 @@
 #include "spice_shim.h"
+#include "vmm_audio_out.h"
 
 #include <spice-client.h>
 #include <channel-main.h>
-#include <spice-audio.h>
+#include <channel-playback.h>
 #include <channel-display.h>
 #include <spice/vd_agent.h>
 #include <glib.h>
@@ -42,6 +43,10 @@ struct VMMSpiceSession {
     guint clipboard_release_src;
 
     int audio_enabled;
+    SpiceChannel *playback;      /* guest → Mac audio, played natively */
+    VMMAudioOut  *audio_out;
+    int guest_muted;
+    float guest_volume;
 };
 
 /* ---- Shared GLib runner ------------------------------------------------- *
@@ -326,7 +331,7 @@ static gboolean host_grab_cb(gpointer data) {
 static gboolean host_notify_cb(gpointer data) {
     typedef struct { VMMSpiceSession *s; uint32_t type; GByteArray *bytes; } NotifyOp;
     NotifyOp *op = data;
-    if (op->s->main_channel && op->bytes && op->bytes->len > 0) {
+    if (op->s->main_channel && op->bytes) {
         spice_main_channel_clipboard_selection_notify(
             SPICE_MAIN_CHANNEL(op->s->main_channel),
             VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
@@ -335,6 +340,72 @@ static gboolean host_notify_cb(gpointer data) {
     if (op->bytes) g_byte_array_free(op->bytes, TRUE);
     g_free(op);
     return G_SOURCE_REMOVE;
+}
+
+/* ---- guest audio playback (runner thread) ---- */
+
+static void apply_output_volume(VMMSpiceSession *s) {
+    float v = s->guest_muted ? 0.0f : s->guest_volume;
+    vmm_audio_out_set_volume(s->audio_out, s->audio_enabled ? v : 0.0f);
+}
+
+static void on_playback_start(SpicePlaybackChannel *channel, gint format,
+                              gint channels, gint rate, gpointer user_data) {
+    (void)channel;
+    VMMSpiceSession *s = user_data;
+    SHIMLOG("playback-start fmt=%d channels=%d rate=%d", format, channels, rate);
+    if (format != SPICE_AUDIO_FMT_S16 || !s->audio_enabled)
+        return;
+    if (!s->audio_out)
+        s->audio_out = vmm_audio_out_new();
+    if (vmm_audio_out_start(s->audio_out, channels, rate) != 0)
+        SHIMLOG("playback: CoreAudio output failed to start");
+    apply_output_volume(s);
+}
+
+static void on_playback_data(SpicePlaybackChannel *channel, gpointer data,
+                             gint size, gpointer user_data) {
+    (void)channel;
+    VMMSpiceSession *s = user_data;
+    if (s->audio_enabled && size > 0)
+        vmm_audio_out_write(s->audio_out, data, (size_t)size);
+}
+
+static void on_playback_stop(SpicePlaybackChannel *channel, gpointer user_data) {
+    (void)channel;
+    VMMSpiceSession *s = user_data;
+    SHIMLOG("playback-stop");
+    vmm_audio_out_stop(s->audio_out);
+}
+
+static void on_playback_get_delay(SpicePlaybackChannel *channel, gpointer user_data) {
+    VMMSpiceSession *s = user_data;
+    if (s->audio_out)
+        spice_playback_channel_set_delay(channel, vmm_audio_out_delay_ms(s->audio_out));
+}
+
+static void on_playback_volume(GObject *obj, GParamSpec *pspec, gpointer user_data) {
+    (void)pspec;
+    VMMSpiceSession *s = user_data;
+    gboolean mute = FALSE;
+    guint8 nchannels = 0;
+    guint16 *volume = NULL;
+    g_object_get(obj, "mute", &mute, "nchannels", &nchannels, "volume", &volume, NULL);
+    s->guest_muted = mute ? 1 : 0;
+    if (volume && nchannels > 0) {
+        guint32 sum = 0;
+        for (guint8 i = 0; i < nchannels; i++) sum += volume[i];
+        s->guest_volume = (float)sum / (float)nchannels / 65535.0f;
+    }
+    apply_output_volume(s);
+}
+
+static void release_audio(VMMSpiceSession *s) {
+    if (s->audio_out) {
+        vmm_audio_out_free(s->audio_out);
+        s->audio_out = NULL;
+    }
+    s->playback = NULL;
 }
 
 /* ---- session channel discovery ---- */
@@ -379,9 +450,19 @@ static void on_channel_new(SpiceSession *session, SpiceChannel *channel,
     } else if (type == SPICE_CHANNEL_INPUTS) {
         s->inputs = SPICE_INPUTS_CHANNEL(channel);
         spice_channel_connect(channel);
-    } else if (type == SPICE_CHANNEL_PLAYBACK || type == SPICE_CHANNEL_RECORD) {
-        SHIMLOG("channel-new audio type=%d (handled by SpiceAudio)", type);
+    } else if (type == SPICE_CHANNEL_PLAYBACK) {
+        s->playback = channel;
+        g_signal_connect(channel, "playback-start", G_CALLBACK(on_playback_start), s);
+        g_signal_connect(channel, "playback-data", G_CALLBACK(on_playback_data), s);
+        g_signal_connect(channel, "playback-stop", G_CALLBACK(on_playback_stop), s);
+        g_signal_connect(channel, "playback-get-delay", G_CALLBACK(on_playback_get_delay), s);
+        g_signal_connect(channel, "notify::volume", G_CALLBACK(on_playback_volume), s);
+        g_signal_connect(channel, "notify::mute", G_CALLBACK(on_playback_volume), s);
+        if (s->audio_enabled)
+            spice_channel_connect(channel);
     }
+    /* The record (microphone) channel is left unconnected: capturing the Mac's
+       microphone would need a usage description and audio-input entitlement. */
 }
 
 static void on_channel_destroy(SpiceSession *session, SpiceChannel *channel,
@@ -395,22 +476,21 @@ static void on_channel_destroy(SpiceSession *session, SpiceChannel *channel,
     }
     if (channel == s->main_channel) s->main_channel = NULL;
     if (SPICE_CHANNEL(s->inputs) == channel) s->inputs = NULL;
-}
-
-static void apply_audio(VMMSpiceSession *s) {
-    if (!s->session)
-        return;
-    g_object_set(s->session, "enable-audio", s->audio_enabled ? TRUE : FALSE, NULL);
-    if (s->audio_enabled) {
-        SpiceAudio *audio = spice_audio_get(s->session, g_runner_ctx);
-        SHIMLOG("audio %s (backend=%s)", audio ? "enabled" : "unavailable",
-                audio ? "gstreamer" : "none");
+    if (channel == s->playback) {
+        vmm_audio_out_stop(s->audio_out);
+        s->playback = NULL;
     }
 }
 
+/* Runtime toggle (Settings): playback is muted rather than torn down, and a
+   playback channel left unconnected at start is connected on first enable. */
 static gboolean audio_enable_cb(gpointer data) {
     VMMSpiceSession *s = data;
-    apply_audio(s);
+    if (s->audio_enabled && s->playback)
+        spice_channel_connect(s->playback);  /* no-op once connected */
+    if (!s->audio_enabled)
+        vmm_audio_out_stop(s->audio_out);
+    apply_output_volume(s);
     return G_SOURCE_REMOVE;
 }
 
@@ -427,7 +507,10 @@ static gboolean start_cb(gpointer data) {
     g_signal_connect(s->session, "channel-new", G_CALLBACK(on_channel_new), s);
     g_signal_connect(s->session, "channel-destroy", G_CALLBACK(on_channel_destroy), s);
 
-    apply_audio(s);
+    /* Audio channels are always negotiated so the Settings toggle can take
+       effect mid-session; playback goes through CoreAudio (vmm_audio_out.c),
+       not spice-gtk's GStreamer backend, whose plugins aren't bundled. */
+    g_object_set(s->session, "enable-audio", TRUE, NULL);
     /* USB redirection is intentionally disabled: claiming a host USB interface
        fails on macOS (LIBUSB_ERROR_ACCESS), so the feature was removed. */
     g_object_set(s->session, "enable-usbredir", FALSE, NULL);
@@ -465,6 +548,7 @@ static gboolean stop_cb(gpointer data) {
         s->clipboard_release_src = 0;
     }
     s->inputs = NULL; s->display = NULL; s->main_channel = NULL;
+    release_audio(s);
     memset(s->displays, 0, sizeof(s->displays));
     s->monitor_count = 0;
     s->host_clip_grabbed = 0;
@@ -487,6 +571,7 @@ VMMSpiceSession *vmm_spice_session_create(const char *host, int port,
     s->cb = callbacks;
     s->active_channel_id = 0;
     s->active_monitor_id = 0;
+    s->guest_volume = 1.0f;
     return s;
 }
 
@@ -538,7 +623,10 @@ static gboolean key_cb(gpointer data) {
 static gboolean motion_cb(gpointer data) {
     InputEvent *e = data;
     if (e->s->inputs)
-        spice_inputs_channel_position(e->s->inputs, e->a, e->b, 0, e->c);
+        /* Coordinates are in the shown surface, i.e. the active display
+           channel's — not always channel 0 (multi-head QXL). */
+        spice_inputs_channel_position(e->s->inputs, e->a, e->b,
+                                      e->s->active_channel_id, e->c);
     return G_SOURCE_REMOVE;
 }
 
@@ -569,6 +657,11 @@ static void invoke(VMMSpiceSession *s, GSourceFunc fn, InputEvent ev) {
 }
 
 void vmm_spice_key(VMMSpiceSession *s, uint32_t scancode, int down) {
+    /* Callers use the familiar 0xE0xx notation for extended keys; spice-gtk
+     * wants "drop the prefix, OR with 0x100" (spice_make_scancode masks with
+     * 0x37f, so 0xE048 would otherwise reach the guest as keypad 8). */
+    if ((scancode & 0xFF00) == 0xE000)
+        scancode = 0x100 | (scancode & 0xFF);
     invoke(s, key_cb, (InputEvent){ .scancode = scancode, .a = down });
 }
 
@@ -678,7 +771,8 @@ void vmm_spice_audio_enable(VMMSpiceSession *s, int enabled) {
 
 void vmm_spice_clipboard_host_notify(VMMSpiceSession *s, uint32_t type,
                                      const uint8_t *data, size_t size) {
-    if (!s || !s->clipboard_enabled || !data || size == 0 || !g_runner_ctx) return;
+    /* size 0 is a valid (empty) reply — the guest is waiting on one. */
+    if (!s || !s->clipboard_enabled || (!data && size) || !g_runner_ctx) return;
     typedef struct { VMMSpiceSession *s; uint32_t type; GByteArray *bytes; } NotifyOp;
     NotifyOp *op = g_new0(NotifyOp, 1);
     op->s = s;

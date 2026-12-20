@@ -726,3 +726,255 @@ extension DomainConfigTests {
         XCTAssertFalse(frag.contains("<address"))
     }
 }
+
+// MARK: - XML correctness fixes (editor round-trips libvirt would reject)
+
+extension DomainConfigTests {
+    private var vmXML: String { """
+        <domain type='kvm'>
+          <name>vm1</name><uuid>11111111-2222-3333-4444-555555555555</uuid>
+          <memory unit='KiB'>4194304</memory>
+          <vcpu placement='static' current='2'>4</vcpu>
+          <sysinfo type='smbios'><system><entry name='uuid'>11111111-2222-3333-4444-555555555555</entry></system></sysinfo>
+          <os firmware='efi'><type arch='x86_64' machine='pc-q35-8.2'>hvm</type>
+            <loader readonly='yes' secure='yes' type='pflash'>/usr/share/OVMF/OVMF_CODE_4M.secboot.fd</loader>
+            <nvram>/var/lib/libvirt/qemu/nvram/vm1_VARS.fd</nvram></os>
+          <cpu mode='host-passthrough' check='none' migratable='on'>
+            <topology sockets='1' dies='1' cores='4' threads='1'/>
+          </cpu>
+          <devices>
+            <disk type='block' device='disk'>
+              <driver name='qemu' type='raw'/><source dev='/dev/vg0/vm1'/>
+              <target dev='vda' bus='virtio'/>
+              <address type='pci' domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+            </disk>
+            <disk type='volume' device='disk'>
+              <driver name='qemu' type='qcow2'/><source pool='default' volume='data.qcow2'/>
+              <target dev='vdb' bus='virtio'/><shareable/>
+            </disk>
+            <disk type='file' device='cdrom'>
+              <driver name='qemu' type='raw'/><source file='/isos/x.iso'/>
+              <target dev='sda' bus='sata'/><readonly/>
+              <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+            </disk>
+            <disk type='file' device='disk'>
+              <driver name='qemu' type='qcow2'/><source file='/img/scratch.qcow2'/>
+              <target dev='vdc' bus='virtio'/>
+            </disk>
+            <interface type='network'><mac address='52:54:00:00:00:01'/><source network='default'/><model type='virtio'/></interface>
+            <interface type='network'><mac address='52:54:00:00:00:02'/><source network='default'/><model type='virtio'/></interface>
+            <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1' passwd='s3cret'>
+              <listen type='address' address='127.0.0.1'/>
+            </graphics>
+            <video><model type='qxl' ram='65536' vram='65536' vgamem='16384' heads='1' primary='yes'/></video>
+          </devices>
+        </domain>
+        """
+    }
+
+    func testVcpuSetterDropsCurrentAndKeepsTopologyConsistent() throws {
+        var c = try DomainConfig(xml: vmXML)
+        XCTAssertEqual(c.vcpu, 4)
+        XCTAssertEqual(c.vcpuCurrent, 2)
+
+        c.vcpu = 6   // 1 socket × 1 die × 1 thread → 6 cores
+        var c2 = try DomainConfig(xml: c.xmlString())
+        XCTAssertEqual(c2.vcpu, 6)
+        XCTAssertEqual(c2.vcpuCurrent, 6, "stale current='2' must not survive")
+        XCTAssertEqual(c2.cpuTopology?.cores, 6)
+
+        // Not divisible by sockets × threads → collapse to 1 socket of N cores.
+        c2.cpuTopology = (sockets: 2, cores: 2, threads: 2)
+        c2.vcpu = 3
+        let t = try XCTUnwrap(c2.cpuTopology)
+        XCTAssertEqual(t.sockets * t.cores * t.threads, 3)
+        XCTAssertFalse(c2.xmlString().contains("dies=\"2\""))
+    }
+
+    func testCpuModeSwitchDropsAttributesLibvirtRejects() throws {
+        var c = try DomainConfig(xml: vmXML)
+        c.cpuMode = "host-model"
+        let out = c.xmlString()
+        XCTAssertFalse(out.contains("migratable"), "migratable is only valid for host-passthrough/maximum")
+        XCTAssertTrue(out.contains("<topology"), "topology survives a mode change")
+
+        c.cpuMode = "custom"
+        c.cpuModelName = "Skylake-Client"
+        c.cpuMode = "host-passthrough"
+        XCTAssertEqual(c.cpuModelName, "", "a named model belongs to custom mode only")
+    }
+
+    func testDiskBusChangeDropsAddressAndRetargets() throws {
+        let c = try DomainConfig(xml: vmXML)
+        c.setField(deviceID: "disk-0", .childAttr(child: "target", attr: "bus"), string: "sata")
+        let frag = try XCTUnwrap(c.deviceXML(id: "disk-0"))
+        XCTAssertFalse(frag.contains("<address"), "a PCI address is invalid on SATA")
+        XCTAssertEqual(c.disk(id: "disk-0")?.bus, "sata")
+        XCTAssertEqual(c.disk(id: "disk-0")?.target, "sdb", "sda is the CD-ROM; vd* doesn't fit SATA")
+
+        // Same prefix family keeps the target name.
+        c.setField(deviceID: "disk-2", .childAttr(child: "target", attr: "bus"), string: "scsi")
+        XCTAssertEqual(c.disk(id: "disk-2")?.target, "sda")
+        XCTAssertFalse(c.deviceXML(id: "disk-2")!.contains("<address"))
+    }
+
+    func testNextTargetDevPrefixesAndOverflow() throws {
+        let c = try DomainConfig(xml: vmXML)
+        XCTAssertEqual(c.nextTargetDev(bus: "virtio"), "vdd")
+        XCTAssertEqual(c.nextTargetDev(bus: "sata"), "sdb")
+        XCTAssertEqual(c.nextTargetDev(bus: "usb"), "sdb")
+        XCTAssertEqual(c.nextTargetDev(bus: "ide"), "hda")
+        XCTAssertEqual(DomainConfig.diskSuffix(0), "a")
+        XCTAssertEqual(DomainConfig.diskSuffix(25), "z")
+        XCTAssertEqual(DomainConfig.diskSuffix(26), "aa")
+        XCTAssertEqual(DomainConfig.diskSuffix(27), "ab")
+        XCTAssertEqual(DomainConfig.diskSuffix(26 + 26 * 26), "aaa")
+
+        var many = "<domain type='kvm'><name>m</name><devices>"
+        for i in 0..<26 {
+            many += "<disk type='file' device='disk'><target dev='vd\(DomainConfig.diskSuffix(i))' bus='virtio'/></disk>"
+        }
+        many += "</devices></domain>"
+        XCTAssertEqual(try DomainConfig(xml: many).nextTargetDev(bus: "virtio"), "vdaa")
+    }
+
+    func testGraphicsListenKeepsListenChildInSync() throws {
+        let c = try DomainConfig(xml: vmXML)
+        let id = try XCTUnwrap(c.deviceList().first { $0.kind == .graphics }?.id)
+        c.setField(deviceID: id, .attr("listen"), string: "0.0.0.0")
+        var frag = try XCTUnwrap(c.deviceXML(id: id))
+        XCTAssertTrue(frag.contains("listen=\"0.0.0.0\""))
+        XCTAssertTrue(frag.contains("address=\"0.0.0.0\""))
+        XCTAssertFalse(frag.contains("127.0.0.1"), "attribute and <listen> must agree")
+        XCTAssertTrue(frag.contains("passwd=\"s3cret\""), "unrelated attributes survive")
+
+        c.setField(deviceID: id, .attr("listen"), string: nil)   // hypervisor default
+        frag = try XCTUnwrap(c.deviceXML(id: id))
+        XCTAssertFalse(frag.contains("listen="))
+        XCTAssertFalse(frag.contains("<listen"))
+    }
+
+    func testVideoModelChangeDropsQxlOnlyAttributes() throws {
+        let c = try DomainConfig(xml: vmXML)
+        c.setField(deviceID: "video-0", .childAttr(child: "model", attr: "type"), string: "virtio")
+        let frag = try XCTUnwrap(c.deviceXML(id: "video-0"))
+        XCTAssertTrue(frag.contains("type=\"virtio\""))
+        for a in ["ram=", "vram=", "vgamem="] { XCTAssertFalse(frag.contains(a), a) }
+        XCTAssertTrue(frag.contains("primary=\"yes\""))
+    }
+
+    func testDiskInfoExposesPoolSharingAndTargets() throws {
+        let c = try DomainConfig(xml: vmXML)
+        let d = c.disks
+        XCTAssertEqual(d[0].sourceKey, "/dev/vg0/vm1")
+        XCTAssertEqual(d[1].pool, "default")
+        XCTAssertEqual(d[1].sourceKey, "default/data.qcow2")
+        XCTAssertTrue(d[1].shareable)
+        XCTAssertTrue(d[2].readOnly)
+        XCTAssertNil(c.disk(id: "disk-1")?.source, "a volume name is not a path")
+        XCTAssertEqual(c.diskDeviceID(forTarget: "sda"), "disk-2")
+        XCTAssertNil(c.diskDeviceID(forTarget: "sdz"))
+    }
+
+    func testCloneRemapsBlockAndVolumeDisksAndSysinfo() throws {
+        let c = try DomainConfig(xml: vmXML)
+        let out = c.xmlForClone(newName: "vm2", diskPathMap: [
+            "/dev/vg0/vm1": "/dev/vg0/vm1-vm2",
+            "default/data.qcow2": "/var/lib/libvirt/images/data-vm2.qcow2",
+            "/isos/x.iso": "",                 // skipped CD-ROM → empty drive
+            "/img/scratch.qcow2": "",          // skipped disk → detached
+        ])
+        let clone = try DomainConfig(xml: out)
+        XCTAssertEqual(clone.name, "vm2")
+        XCTAssertFalse(out.contains("/dev/vg0/vm1\""), "block disk must not point at the original LV")
+        XCTAssertTrue(out.contains("dev=\"/dev/vg0/vm1-vm2\""))
+        XCTAssertFalse(out.contains("data.qcow2\""), "pool volume must not be shared")
+        XCTAssertTrue(out.contains("file=\"/var/lib/libvirt/images/data-vm2.qcow2\""))
+        XCTAssertFalse(out.contains("scratch.qcow2"))
+        XCTAssertEqual(clone.disks.count, 3)
+        XCTAssertEqual(clone.disks.first { $0.device == "cdrom" }?.source, nil)
+        // SMBIOS uuid follows the new <uuid>.
+        XCTAssertFalse(out.contains("11111111-2222-3333-4444-555555555555"))
+        XCTAssertFalse(out.contains("nvram"))
+        XCTAssertFalse(out.contains("52:54:00:00:00:01"))
+    }
+
+    func testSetDiskSourcePicksBlockTypeAndVolumeFormat() throws {
+        let c = try DomainConfig(xml: vmXML)
+        c.setDiskSource(deviceID: "disk-3", path: "/dev/vg0/new", format: nil)
+        var frag = try XCTUnwrap(c.deviceXML(id: "disk-3"))
+        XCTAssertTrue(frag.contains("type=\"block\""))
+        XCTAssertTrue(frag.contains("dev=\"/dev/vg0/new\""))
+        XCTAssertTrue(frag.contains("type=\"raw\""), "block devices are raw")
+
+        c.setDiskSource(deviceID: "disk-3", path: "/img/b.img", format: "qcow2")
+        frag = try XCTUnwrap(c.deviceXML(id: "disk-3"))
+        XCTAssertTrue(frag.contains("type=\"file\""))
+        XCTAssertTrue(frag.contains("file=\"/img/b.img\""))
+        XCTAssertTrue(frag.contains("type=\"qcow2\""))
+
+        XCTAssertEqual(DeviceBuilder.imageFormat(volumeFormat: "raw", path: "/a.qcow2"), "raw")
+        XCTAssertEqual(DeviceBuilder.imageFormat(volumeFormat: "iso", path: "/a.iso"), nil)
+        XCTAssertTrue(DeviceBuilder.disk(path: "/dev/sdb", format: "raw", bus: "virtio",
+                                         target: "vdb", readOnly: false).contains("<source dev='/dev/sdb'/>"))
+    }
+
+    func testVirtiofsAddsSharedMemoryBackingAndEscapes() throws {
+        let c = try DomainConfig(xml: vmXML)
+        try c.appendDeviceXML(DeviceBuilder.filesystem(source: "/srv/a'b&c", target: "tag"))
+        let out = c.xmlString()
+        XCTAssertTrue(out.contains("<memoryBacking>"))
+        XCTAssertTrue(out.contains("type=\"memfd\""))
+        XCTAssertTrue(out.contains("mode=\"shared\""))
+        XCTAssertTrue(out.contains("/srv/a'b&amp;c") || out.contains("/srv/a&apos;b&amp;c"))
+        // Idempotent: a second share doesn't duplicate the backing.
+        try c.appendDeviceXML(DeviceBuilder.filesystem(source: "/srv/x", target: "x"))
+        XCTAssertEqual(c.xmlString().components(separatedBy: "<memoryBacking>").count - 1, 1)
+    }
+
+    func testFirmwareReselectIsNoOp() throws {
+        let c = try DomainConfig(xml: vmXML)
+        c.setFirmware(efi: true)
+        XCTAssertTrue(c.xmlString().contains("OVMF_CODE_4M.secboot.fd"), "explicit loader kept")
+    }
+
+    func testDiffSignaturesKeepIdenticalNICsDistinctAndCompareCurrentVcpus() throws {
+        let c = try DomainConfig(xml: vmXML)
+        let nics = c.deviceDiffSignatures().filter { $0.hasPrefix("NIC") }
+        XCTAssertEqual(nics.count, 2)
+
+        let saved = vmXML
+        let live = vmXML.replacingOccurrences(of: "current='2'>4<", with: "current='3'>4<")
+        let changes = try DomainConfigDiff.changes(liveXML: live, savedXML: saved)
+        let v = try XCTUnwrap(changes.first { $0.label == "vCPUs" })
+        XCTAssertEqual(v.liveValue, "3")
+        XCTAssertEqual(v.savedValue, "2")
+    }
+
+    func testNewVMTemplateTopologyFormatAndDisplayDevices() throws {
+        let win11 = GuestOS.catalog.first { $0.id == "win11" }!
+        let spec = NewVMSpec(name: "w", os: win11, firmware: .uefi, memoryMiB: 8192, vcpus: 4,
+                             install: .importDisk, diskPath: "/dev/vg0/w", diskFormat: "raw",
+                             networkSource: "default", graphics: .vnc)
+        let xml = DomainTemplate.buildXML(spec, domainType: "kvm", emulator: "/e", arch: "x86_64")
+        let c = try DomainConfig(xml: xml)
+        XCTAssertEqual(c.cpuTopology?.sockets, 1)
+        XCTAssertEqual(c.cpuTopology?.cores, 4)
+        XCTAssertEqual(c.cpuMode, "host-passthrough")
+        XCTAssertTrue(xml.contains("<disk type='block' device='disk'>"))
+        XCTAssertTrue(xml.contains("<source dev='/dev/vg0/w'/>"))
+        XCTAssertTrue(xml.contains("type='raw' discard='unmap'"))
+        XCTAssertFalse(xml.contains("spicevmc"), "no SPICE agent channel on a VNC display")
+        XCTAssertTrue(xml.contains("<stats period='5'/>"))
+
+        var spice = spec
+        spice.graphics = .spice
+        XCTAssertTrue(DomainTemplate.buildXML(spice, domainType: "kvm", emulator: "/e", arch: "x86_64")
+            .contains("com.redhat.spice.0"))
+        // Without KVM, host-passthrough can't start; keep the default CPU model.
+        let tcg = try DomainConfig(xml: DomainTemplate.buildXML(spec, domainType: "qemu",
+                                                                emulator: "/e", arch: "x86_64"))
+        XCTAssertEqual(tcg.cpuMode, "")
+        XCTAssertEqual(tcg.cpuTopology?.cores, 4)
+    }
+}

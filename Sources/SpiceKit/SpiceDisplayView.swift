@@ -10,6 +10,10 @@ public final class SpiceDisplayView: NSView {
     private var fbHeight = 0
     private var buttonMask: Int32 = 0
     private var pressedModifiers: Set<UInt16> = []
+    /// Non-modifier keys currently held in the guest (released on focus loss).
+    private var pressedKeys: Set<UInt16> = []
+    /// Trackpad scroll distance not yet turned into wheel clicks.
+    private var scrollRemainder: CGFloat = 0
     private var trackingAreaRef: NSTrackingArea?
 
     public override var isFlipped: Bool { true }
@@ -37,6 +41,12 @@ public final class SpiceDisplayView: NSView {
 
     /// Pushes the current framebuffer into the layer. Safe to call after reparenting
     /// or fullscreen resize (draw-based rendering breaks when the view is layer-backed).
+    ///
+    /// Geometry matches `imageRect` exactly (and RoyalVNCKit's VNC view): one
+    /// guest pixel is one point, downscaled to fit when the pane is smaller,
+    /// upscaled only in fullscreen. The layer's `contentsScale` stays 1 — with
+    /// the Retina factor (2) a centred framebuffer rendered at half size, and
+    /// clicks landed in the wrong place.
     public func refreshDisplay() {
         wantsLayer = true
         guard let layer else { return }
@@ -44,32 +54,36 @@ public final class SpiceDisplayView: NSView {
         layer.backgroundColor = NSColor.black.cgColor
         layer.isOpaque = true
         layer.masksToBounds = true
-        if let window {
-            let scale = window.screen?.backingScaleFactor ?? window.backingScaleFactor
-            layer.contentsScale = scale
-        }
+        layer.contentsScale = 1
         guard fbWidth > 0, fbHeight > 0, bounds.width > 0, bounds.height > 0 else {
             layer.contents = nil
             return
         }
-        // Fill the screen (aspect-preserved) in fullscreen; otherwise only ever
-        // downscale, so a windowed console stays crisp at 1:1.
-        let size = bounds.size
-        let fullscreen = window?.styleMask.contains(.fullScreen) ?? false
-        if fullscreen {
+        if displayScale < 1 || isFullscreen {
             layer.contentsGravity = .resizeAspect
-        } else if size.width >= CGFloat(fbWidth), size.height >= CGFloat(fbHeight) {
-            layer.contentsGravity = .center
+            layer.magnificationFilter = .linear
         } else {
-            layer.contentsGravity = .resizeAspect
+            // Exactly 1 px → 1 pt (2×2 device pixels on Retina): keep it sharp.
+            layer.contentsGravity = .center
+            layer.magnificationFilter = .nearest
         }
+        layer.minificationFilter = .trilinear
         layer.contents = bridge?.makeImage()
     }
 
-    /// Aspect-fit rect for the framebuffer within the current bounds (letterboxed).
+    private var isFullscreen: Bool { window?.styleMask.contains(.fullScreen) ?? false }
+
+    /// Points per guest pixel: fit to the view, never enlarged outside fullscreen.
+    private var displayScale: CGFloat {
+        guard fbWidth > 0, fbHeight > 0, bounds.width > 0, bounds.height > 0 else { return 1 }
+        let fit = min(bounds.width / CGFloat(fbWidth), bounds.height / CGFloat(fbHeight))
+        return isFullscreen ? fit : min(1, fit)
+    }
+
+    /// Where the framebuffer is drawn within the bounds (centred, letterboxed).
     private var imageRect: CGRect {
         guard fbWidth > 0, fbHeight > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
-        let scale = min(bounds.width / CGFloat(fbWidth), bounds.height / CGFloat(fbHeight))
+        let scale = displayScale
         let w = CGFloat(fbWidth) * scale, h = CGFloat(fbHeight) * scale
         return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
     }
@@ -112,8 +126,24 @@ public final class SpiceDisplayView: NSView {
     public override func mouseUp(with event: NSEvent)    { releaseButton(1, mask: 1, event: event) }
     public override func rightMouseDown(with event: NSEvent) { pressButton(3, mask: 4, event: event) }
     public override func rightMouseUp(with event: NSEvent)   { releaseButton(3, mask: 4, event: event) }
-    public override func otherMouseDown(with event: NSEvent) { pressButton(2, mask: 2, event: event) }
-    public override func otherMouseUp(with event: NSEvent)   { releaseButton(2, mask: 2, event: event) }
+    public override func otherMouseDown(with event: NSEvent) {
+        let (button, mask) = Self.otherButton(event)
+        pressButton(button, mask: mask, event: event)
+    }
+    public override func otherMouseUp(with event: NSEvent) {
+        let (button, mask) = Self.otherButton(event)
+        releaseButton(button, mask: mask, event: event)
+    }
+
+    /// Middle (NSEvent button 2) and the back/forward side buttons (3, 4) as
+    /// SPICE MIDDLE / SIDE / EXTRA — previously every extra button was "middle".
+    private static func otherButton(_ event: NSEvent) -> (Int32, Int32) {
+        switch event.buttonNumber {
+        case 3: return (6, 1 << 5)   // SPICE_MOUSE_BUTTON_SIDE
+        case 4: return (7, 1 << 6)   // SPICE_MOUSE_BUTTON_EXTRA
+        default: return (2, 1 << 1)  // SPICE_MOUSE_BUTTON_MIDDLE
+        }
+    }
 
     private func pressButton(_ button: Int32, mask: Int32, event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -127,20 +157,43 @@ public final class SpiceDisplayView: NSView {
         session?.sendButton(button, mask: buttonMask, down: false)
     }
 
+    /// Wheel mice send one event per notch; trackpads send a stream of tiny
+    /// precise deltas (plus momentum). Sending a wheel click per trackpad event
+    /// flung the guest hundreds of lines, so accumulate ~one notch per click.
     public override func scrollWheel(with event: NSEvent) {
-        if event.scrollingDeltaY == 0 { return }
-        session?.sendWheel(up: event.scrollingDeltaY > 0, mask: buttonMask)
+        let dy = event.scrollingDeltaY
+        guard event.hasPreciseScrollingDeltas else {
+            if dy != 0 { session?.sendWheel(up: dy > 0, mask: buttonMask) }
+            return
+        }
+        if event.phase == .began { scrollRemainder = 0 }
+        scrollRemainder += dy
+        let notch: CGFloat = 16
+        var clicks = 0
+        while abs(scrollRemainder) >= notch, clicks < 8 {
+            let up = scrollRemainder > 0
+            session?.sendWheel(up: up, mask: buttonMask)
+            scrollRemainder -= up ? notch : -notch
+            clicks += 1
+        }
     }
 
     // MARK: - Keyboard
 
     public override func keyDown(with event: NSEvent) {
-        if let sc = SpiceKeymap.scancode(forMacKeyCode: event.keyCode) {
-            session?.sendKey(scancode: sc, down: true)
+        guard let sc = SpiceKeymap.scancode(forMacKeyCode: event.keyCode) else { return }
+        session?.sendKey(scancode: sc, down: true)
+        if event.modifierFlags.contains(.command) {
+            // AppKit never delivers keyUp for a key pressed while ⌘ is held,
+            // which left it stuck down in the guest — release it right away.
+            session?.sendKey(scancode: sc, down: false)
+        } else {
+            pressedKeys.insert(event.keyCode)
         }
     }
 
     public override func keyUp(with event: NSEvent) {
+        pressedKeys.remove(event.keyCode)
         if let sc = SpiceKeymap.scancode(forMacKeyCode: event.keyCode) {
             session?.sendKey(scancode: sc, down: false)
         }
@@ -157,22 +210,43 @@ public final class SpiceDisplayView: NSView {
             session?.sendKey(scancode: sc, down: false)
             return
         }
-        guard SpiceKeymap.modifierKeyCodes.contains(kc) else { return }
+        guard let mask = Self.deviceModifierMask[kc] else { return }
 
-        // Toggle press/release per keycode — robust regardless of which flag bits
-        // the event carries.
-        if pressedModifiers.remove(kc) != nil {
-            session?.sendKey(scancode: sc, down: false)
-        } else {
+        // Use the per-key (left/right) device bits for the new state rather than
+        // toggling: after ⌘-Tabbing back, the release of a ⌘ pressed elsewhere
+        // must not be mistaken for a press (it then stayed down in the guest).
+        let isDown = (event.modifierFlags.rawValue & mask) != 0
+        if isDown, !pressedModifiers.contains(kc) {
             pressedModifiers.insert(kc)
             session?.sendKey(scancode: sc, down: true)
+        } else if !isDown, pressedModifiers.contains(kc) {
+            pressedModifiers.remove(kc)
+            session?.sendKey(scancode: sc, down: false)
         }
     }
+
+    /// IOKit `NX_DEVICE*KEYMASK` bits carried in `NSEvent.modifierFlags`.
+    private static let deviceModifierMask: [UInt16: UInt] = [
+        0x3B: 0x0001,  // left control
+        0x38: 0x0002,  // left shift
+        0x3C: 0x0004,  // right shift
+        0x37: 0x0008,  // left command
+        0x36: 0x0010,  // right command
+        0x3A: 0x0020,  // left option
+        0x3D: 0x0040,  // right option
+        0x3E: 0x2000,  // right control
+    ]
 
     /// Releases every modifier we believe is held. Called when the console loses
     /// keyboard focus so a modifier can't get "stuck down" in the guest (e.g.
     /// holding Shift, then Cmd-Tabbing away — the key-up never reaches us).
     private func releaseHeldModifiers() {
+        for kc in pressedKeys {
+            if let sc = SpiceKeymap.scancode(forMacKeyCode: kc) {
+                session?.sendKey(scancode: sc, down: false)
+            }
+        }
+        pressedKeys.removeAll()
         for kc in pressedModifiers {
             if let sc = SpiceKeymap.scancode(forMacKeyCode: kc) {
                 session?.sendKey(scancode: sc, down: false)

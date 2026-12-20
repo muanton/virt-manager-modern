@@ -1,51 +1,40 @@
 import Foundation
 
-/// A hypervisor preset, mirroring virt-manager's "Hypervisor" dropdown.
+/// The libvirt drivers this app can manage. It is a QEMU/KVM client: the
+/// bundled libvirt has only the remote and test drivers, and the console,
+/// wizard and hardware editor all speak QEMU — so Xen/LXC/bhyve are not
+/// offered (a raw URI is still accepted for anything unusual).
 enum Hypervisor: String, CaseIterable, Identifiable, Hashable {
     case qemuSystem  = "QEMU/KVM"
-    case qemuSession = "QEMU/KVM User Session"
-    case xen         = "Xen"
-    case lxc         = "LXC (Linux Containers)"
-    case bhyve       = "Bhyve"
-    case test        = "Test (dummy driver)"
+    case qemuSession = "QEMU/KVM user session"
 
     var id: String { rawValue }
-
-    var driver: String {
-        switch self {
-        case .qemuSystem, .qemuSession: return "qemu"
-        case .xen:   return "xen"
-        case .lxc:   return "lxc"
-        case .bhyve: return "bhyve"
-        case .test:  return "test"
-        }
-    }
-
-    var path: String {
-        switch self {
-        case .qemuSession: return "session"
-        case .test:        return "default"
-        default:           return "system"
-        }
-    }
-
-    var supportsRemote: Bool { self != .test }
+    var driver: String { "qemu" }
+    var path: String { self == .qemuSession ? "session" : "system" }
 }
 
-/// A transport for remote connections (virt-manager's "Method").
+/// Remote transports the bundled libvirt client supports. libssh/libssh2 and
+/// SASL are not compiled in, and a Mac has no local libvirtd, so every
+/// connection is remote over one of these.
 enum Transport: String, CaseIterable, Identifiable, Hashable {
-    case ssh     = "ssh"
-    case tls     = "tls"
-    case tcp     = "tcp"
-    case libssh2 = "libssh2"
+    case ssh = "ssh"
+    case tls = "tls"
+    case tcp = "tcp"
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .ssh:     return "SSH"
-        case .tls:     return "TLS (x509)"
-        case .tcp:     return "TCP (plain)"
-        case .libssh2: return "libssh2"
+        case .ssh: return "SSH"
+        case .tls: return "TLS (x509 certificates)"
+        case .tcp: return "TCP (unencrypted)"
+        }
+    }
+
+    var defaultPort: Int {
+        switch self {
+        case .ssh: return 22
+        case .tls: return 16514
+        case .tcp: return 16509
         }
     }
 }
@@ -77,12 +66,33 @@ struct ConnectionConfig: Identifiable, Codable, Hashable {
         return s
     }
 
-    var isRemote: Bool { (host?.isEmpty == false) }
+    /// Transport/host/user/port as actually used — parsed from `customURI`
+    /// when the connection was entered as a raw URI, so consoles and port
+    /// forwards still get an SSH tunnel for `qemu+ssh://user@host:port/system`.
+    var effectiveTransport: String? {
+        guard let parsed = parsedCustomURI else { return transport }
+        let parts = (parsed.scheme ?? "").split(separator: "+", maxSplits: 1)
+        return parts.count == 2 ? String(parts[1]) : nil
+    }
+    var effectiveHost: String? {
+        guard let parsed = parsedCustomURI else { return host?.isEmpty == false ? host : nil }
+        return parsed.host?.isEmpty == false ? parsed.host : nil
+    }
+    var effectiveUser: String? {
+        guard let parsed = parsedCustomURI else { return user?.isEmpty == false ? user : nil }
+        return parsed.user?.isEmpty == false ? parsed.user : nil
+    }
+    var effectivePort: Int? { parsedCustomURI.map { $0.port } ?? port }
+
+    private var parsedCustomURI: URLComponents? {
+        guard let customURI, !customURI.isEmpty else { return nil }
+        return URLComponents(string: customURI)
+    }
 
     /// Host used for SSH tunnelling the console (nil for non-SSH transports).
-    var sshHost: String? { (transport == "ssh") ? host : nil }
-    var sshUser: String? { user }
-    var sshPort: Int? { port }
+    var sshHost: String? { effectiveTransport == "ssh" ? effectiveHost : nil }
+    var sshUser: String? { effectiveUser }
+    var sshPort: Int? { effectivePort }
 
     /// The built-in `test:///default` connection cannot be removed.
     var isBuiltIn: Bool { customURI == "test:///default" }

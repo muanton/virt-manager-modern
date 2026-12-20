@@ -69,7 +69,8 @@ let package = Package(
         // Swift-callable API (session lifecycle, framebuffer, input).
         .target(
             name: "SpiceShim",
-            dependencies: ["CSpice"]
+            dependencies: ["CSpice"],
+            linkerSettings: [.linkedFramework("AudioToolbox")]
         ),
 
         // Swift wrapper + NSView renderer for the SPICE console. Reuses

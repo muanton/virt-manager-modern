@@ -51,6 +51,9 @@ public final class SpiceConsoleSession: ObservableObject {
     private let bridge = SpiceBridge()
     private let clipboard = SpiceClipboard()
     private var tunnel: SSHTunnel?
+    /// Bumped by every start/stop so a start still waiting on its tunnel when
+    /// the user moves on (tab or VM switch) gives up instead of connecting.
+    private var generation = 0
 
     public init() {}
 
@@ -58,6 +61,8 @@ public final class SpiceConsoleSession: ObservableObject {
                       clipboardEnabled: Bool = true,
                       audioEnabled: Bool = true) async {
         guard canStart else { return }
+        generation += 1
+        let gen = generation
         status = .tunneling
 
         let host: String
@@ -69,17 +74,27 @@ public final class SpiceConsoleSession: ObservableObject {
                                       remoteHost: target.remoteVNCHost, remotePort: target.vncPort)
                 try t.start()
                 try await t.waitUntilReady(timeout: 15)
+                guard gen == generation else { t.stop(); return }
                 tunnel = t
                 host = "127.0.0.1"; port = t.localPort
             } else {
                 host = target.remoteVNCHost; port = target.vncPort
             }
         } catch {
-            status = .failed(error.localizedDescription)
+            if gen == generation { status = .failed(error.localizedDescription) }
             return
+        }
+        guard gen == generation else { return }
+        // A retry after failure/disconnect: tear the previous shim session down
+        // first rather than overwriting (and leaking) its handle.
+        if let old = handle {
+            clipboard.stop()
+            vmm_spice_session_stop(old)
+            handle = nil
         }
 
         status = .connecting
+        bridge.beginSession()
         let view = SpiceDisplayView()
         view.bridge = bridge
         view.session = self
@@ -109,6 +124,7 @@ public final class SpiceConsoleSession: ObservableObject {
     }
 
     public func stop() {
+        generation += 1
         clipboard.stop()
         if let handle { vmm_spice_session_stop(handle) }
         handle = nil
@@ -156,6 +172,12 @@ public final class SpiceConsoleSession: ObservableObject {
         vmm_spice_mouse_wheel(handle, up ? 1 : 0, mask)
     }
 
+    /// Turns guest audio playback on/off for the running session.
+    public func setAudioEnabled(_ enabled: Bool) {
+        guard let handle else { return }
+        vmm_spice_audio_enable(handle, enabled ? 1 : 0)
+    }
+
     // MARK: - Multi-monitor
 
     public func refreshMonitors() {
@@ -164,23 +186,19 @@ public final class SpiceConsoleSession: ObservableObject {
             selectedMonitorID = nil
             return
         }
-        let sessionHandle = handle
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            var buf = [VMMMonitorInfo](repeating: VMMMonitorInfo(), count: 16)
-            let n = buf.withUnsafeMutableBufferPointer { ptr in
-                vmm_spice_list_monitors(sessionHandle, ptr.baseAddress, Int32(ptr.count))
-            }
-            let list = (0..<Int(n)).map { SpiceMonitor(buf[$0]) }
-            await MainActor.run {
-                self.monitors = list
-                if let selected = self.selectedMonitorID,
-                   list.contains(where: { $0.id == selected }) {
-                    return
-                }
-                self.selectedMonitorID = list.first?.id
-            }
+        // Synchronous on the main actor, like `stop()`: the shim call is a short
+        // round-trip to the GLib thread. Running it from a detached task raced
+        // `stop()`, which frees the session the call was still writing through.
+        var buf = [VMMMonitorInfo](repeating: VMMMonitorInfo(), count: 16)
+        let n = buf.withUnsafeMutableBufferPointer { ptr in
+            vmm_spice_list_monitors(handle, ptr.baseAddress, Int32(ptr.count))
         }
+        let list = (0..<Int(max(0, n))).map { SpiceMonitor(buf[$0]) }
+        monitors = list
+        if let selected = selectedMonitorID, list.contains(where: { $0.id == selected }) {
+            return
+        }
+        selectedMonitorID = list.first?.id
     }
 
     public func selectMonitor(channelId: Int, monitorId: Int) {

@@ -12,14 +12,27 @@ public struct HostNodeInfo: Sendable, Hashable {
 }
 
 public struct HostMemoryStats: Sendable, Hashable {
+    public init(totalKiB: UInt64?, freeKiB: UInt64?, availableKiB: UInt64?,
+                buffersKiB: UInt64?, cachedKiB: UInt64?) {
+        self.totalKiB = totalKiB; self.freeKiB = freeKiB; self.availableKiB = availableKiB
+        self.buffersKiB = buffersKiB; self.cachedKiB = cachedKiB
+    }
+
     public let totalKiB: UInt64?
     public let freeKiB: UInt64?
     public let availableKiB: UInt64?
     public let buffersKiB: UInt64?
     public let cachedKiB: UInt64?
 
-    /// Best estimate of memory pressure: `available` when present, else `free`.
-    public var usableKiB: UInt64? { availableKiB ?? freeKiB }
+    /// Memory applications could still claim. Linux hosts report no
+    /// `available` field through libvirt, only `free`, `buffers` and `cached`:
+    /// page cache is reclaimable, so counting it as used made a host with a
+    /// warm cache look ~full (e.g. "124 of 125 GiB" while 60 GiB were in use).
+    public var usableKiB: UInt64? {
+        if let availableKiB { return availableKiB }
+        guard let freeKiB else { return nil }
+        return freeKiB + (buffersKiB ?? 0) + (cachedKiB ?? 0)
+    }
 
     public var usedKiB: UInt64? {
         guard let total = totalKiB, let usable = usableKiB else { return nil }

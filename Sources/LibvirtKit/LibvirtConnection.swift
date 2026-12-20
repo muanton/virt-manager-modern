@@ -102,15 +102,33 @@ public final class LibvirtConnection: @unchecked Sendable {
         try await domainXML(uuid: uuid, flags: 0)
     }
 
+    /// Running config in the form meant for saving it as the persistent
+    /// definition (`VIR_DOMAIN_XML_MIGRATABLE`): runtime-only state such as
+    /// aliases and auto-added defaults is left out.
+    public func domainLiveXMLForDefine(uuid: String) async throws -> String {
+        try await domainXML(uuid: uuid, flags: UInt32(VIR_DOMAIN_XML_MIGRATABLE.rawValue))
+    }
+
     /// Saved (persistent) config — `VIR_DOMAIN_XML_INACTIVE`.
     public func domainPersistentXML(uuid: String) async throws -> String {
         try await domainXML(uuid: uuid, flags: UInt32(VIR_DOMAIN_XML_INACTIVE.rawValue))
     }
 
+    /// Domain XML including secrets (`VIR_DOMAIN_XML_SECURE`). Without that
+    /// flag libvirt omits the VNC/SPICE `passwd` attribute, so any edit written
+    /// back with `defineXML` silently removed the console password, and the
+    /// console could never authenticate. Falls back to the redacted XML on a
+    /// read-only connection, where secure dumps are refused.
     public func domainXML(uuid: String, flags: UInt32) async throws -> String {
         try await run { conn in
             try Self.withDomain(conn, uuid: uuid) { dom in
-                guard let cstr = virDomainGetXMLDesc(dom, flags) else {
+                let secure = flags | UInt32(VIR_DOMAIN_XML_SECURE.rawValue)
+                var cstr = virDomainGetXMLDesc(dom, secure)
+                if cstr == nil {
+                    virResetLastError()
+                    cstr = virDomainGetXMLDesc(dom, flags)
+                }
+                guard let cstr else {
                     throw LibvirtError.lastError(fallback: "Failed to read domain XML")
                 }
                 defer { free(cstr) }

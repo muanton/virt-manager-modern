@@ -14,6 +14,7 @@ final class ConsoleDetachController: NSObject, ObservableObject, NSWindowDelegat
     private weak var placeholder: NSView?
     private var constraints: [NSLayoutConstraint] = []
     private var extraRefresh: (() -> Void)?
+    private var windowIsClosing = false
 
     func detach(view: NSView, title: String, refresh: (() -> Void)? = nil) {
         guard window == nil, let parent = view.superview else { return }
@@ -100,13 +101,35 @@ final class ConsoleDetachController: NSObject, ObservableObject, NSWindowDelegat
         }
     }
 
+    /// VNC creates a new framebuffer view whenever the guest changes
+    /// resolution; move the replacement into the detached window, or it keeps
+    /// showing the old, frozen view (with clicks mapped to the old size).
+    func replaceConsoleView(with newView: NSView) {
+        guard let box = host, let old = consoleView, old !== newView else { return }
+        old.removeFromSuperview()
+        // The saved constraints pin the *old* view; activating them on reattach
+        // (no common ancestor any more) would raise. The tab re-pins the view.
+        constraints = []
+        newView.translatesAutoresizingMaskIntoConstraints = true
+        newView.autoresizingMask = [.width, .height]
+        newView.frame = box.bounds
+        box.addSubview(newView)
+        box.consoleView = newView
+        consoleView = newView
+        scheduleRefreshes()
+        DispatchQueue.main.async { newView.window?.makeFirstResponder(newView) }
+    }
+
     func toggleFullscreen() {
         window?.toggleFullScreen(nil)
         scheduleRefreshes()
     }
 
     func windowWillClose(_ notification: Notification) {
+        // The window is already closing (its close button): don't close it again.
+        windowIsClosing = true
         reattach()
+        windowIsClosing = false
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -162,7 +185,9 @@ final class ConsoleDetachController: NSObject, ObservableObject, NSWindowDelegat
 
     private func closeWindow() {
         window?.delegate = nil
-        window?.orderOut(nil)
+        // close(), not orderOut(): ordering out a fullscreen window leaves its
+        // (now empty, black) Space behind.
+        if !windowIsClosing { window?.close() }
         window = nil
         isDetached = false
     }

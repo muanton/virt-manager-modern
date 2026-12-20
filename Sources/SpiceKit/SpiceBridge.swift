@@ -17,6 +17,33 @@ final class SpiceBridge: @unchecked Sendable {
     weak var session: SpiceConsoleSession?
     weak var clipboard: SpiceClipboard?
 
+    /// Identifies the shim session currently feeding this bridge. Callbacks
+    /// capture it on the SPICE thread; main-queue work from a session that has
+    /// since been stopped (and replaced) is dropped instead of, say, marking
+    /// the new console as failed.
+    private(set) var sessionToken = 0
+
+    /// Called on main before a new shim session starts.
+    func beginSession() {
+        lock.lock(); sessionToken += 1; lock.unlock()
+    }
+
+    /// Thread-safe read of the current token.
+    var currentToken: Int {
+        lock.lock(); defer { lock.unlock() }
+        return sessionToken
+    }
+
+    /// Runs `body` on main only if no newer session has started meanwhile.
+    /// The block retains the bridge, so it can't outlive it either.
+    func onMain(_ body: @escaping @MainActor (SpiceBridge) -> Void) {
+        let token = currentToken
+        DispatchQueue.main.async {
+            guard self.currentToken == token else { return }
+            MainActor.assumeIsolated { body(self) }
+        }
+    }
+
     // MARK: - Called from the SPICE thread
 
     func primaryCreate(width: Int, height: Int, stride: Int, data: UnsafePointer<UInt8>) {
@@ -30,9 +57,9 @@ final class SpiceBridge: @unchecked Sendable {
         self.width = width; self.height = height; self.stride = stride
         lock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.view?.primaryChanged(width: width, height: height)
-            self?.session?.markConnected()
+        onMain { bridge in
+            bridge.view?.primaryChanged(width: width, height: height)
+            bridge.session?.markConnected()
         }
     }
 
@@ -85,6 +112,7 @@ final class SpiceBridge: @unchecked Sendable {
 
     func cleanup() {
         lock.lock()
+        sessionToken += 1
         buffer?.deallocate(); buffer = nil; source = nil
         width = 0; height = 0; stride = 0
         lock.unlock()
@@ -118,42 +146,47 @@ let spiceState: @convention(c) (
     UnsafeMutableRawPointer?, Int32, UnsafePointer<CChar>?) -> Void = { ctx, connected, err in
     guard let bridge = spiceBridge(ctx) else { return }
     let message = err.map { String(cString: $0) }
-    DispatchQueue.main.async { [weak session = bridge.session] in
-        session?.handleState(connected: connected != 0, error: message)
-    }
+    bridge.onMain { $0.session?.handleState(connected: connected != 0, error: message) }
 }
+
+// The trampolines below resolve the (unretained) bridge here, on the SPICE
+// thread while it is certainly alive, and hand a retained reference to main.
+// Resolving `ctx` inside the main-queue block could touch a bridge already
+// freed by a console that went away in between.
 
 let spiceClipboardGrab: @convention(c) (
     UnsafeMutableRawPointer?, UInt32, UnsafePointer<UInt32>?, Int32) -> Void = { ctx, _, types, n in
     guard let bridge = spiceBridge(ctx), let types, n > 0 else { return }
     let arr = (0..<Int(n)).map { types[$0] }
-    DispatchQueue.main.async { bridge.clipboard?.guestGrab(types: arr) }
+    bridge.onMain { $0.clipboard?.guestGrab(types: arr) }
 }
 
 let spiceClipboardRequest: @convention(c) (
     UnsafeMutableRawPointer?, UInt32, UInt32) -> Void = { ctx, _, type in
-    DispatchQueue.main.async { spiceBridge(ctx)?.clipboard?.guestRequest(type: type) }
+    guard let bridge = spiceBridge(ctx) else { return }
+    bridge.onMain { $0.clipboard?.guestRequest(type: type) }
 }
 
 let spiceClipboardRelease: @convention(c) (
     UnsafeMutableRawPointer?, UInt32) -> Void = { ctx, _ in
-    DispatchQueue.main.async { spiceBridge(ctx)?.clipboard?.guestRelease() }
+    guard let bridge = spiceBridge(ctx) else { return }
+    bridge.onMain { $0.clipboard?.guestRelease() }
 }
 
 let spiceClipboardData: @convention(c) (
     UnsafeMutableRawPointer?, UInt32, UInt32, UnsafePointer<UInt8>?, Int) -> Void = { ctx, _, type, data, size in
     guard let bridge = spiceBridge(ctx), let data, size > 0 else { return }
     let bytes = Data(bytes: data, count: size)
-    DispatchQueue.main.async { bridge.clipboard?.guestData(type: type, data: bytes) }
+    bridge.onMain { $0.clipboard?.guestData(type: type, data: bytes) }
 }
 
 let spiceMonitorsChanged: @convention(c) (UnsafeMutableRawPointer?) -> Void = { ctx in
-    DispatchQueue.main.async { spiceBridge(ctx)?.session?.handleMonitorsChanged() }
+    guard let bridge = spiceBridge(ctx) else { return }
+    bridge.onMain { $0.session?.handleMonitorsChanged() }
 }
 
 let spiceGlScanoutActive: @convention(c) (
     UnsafeMutableRawPointer?, Int32) -> Void = { ctx, active in
-    DispatchQueue.main.async {
-        spiceBridge(ctx)?.session?.handleGlScanoutActive(active != 0)
-    }
+    guard let bridge = spiceBridge(ctx) else { return }
+    bridge.onMain { $0.session?.handleGlScanoutActive(active != 0) }
 }

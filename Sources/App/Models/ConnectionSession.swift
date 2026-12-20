@@ -19,6 +19,9 @@ final class ConnectionSession: ObservableObject, Identifiable {
     nonisolated var id: UUID { config.id }
 
     @Published private(set) var status: Status = .disconnected
+    /// libvirt's raw error text for the last failed connect (the `.failed`
+    /// status carries a friendlier explanation).
+    @Published private(set) var failureDetail: String?
     @Published private(set) var domains: [DomainSummary] = []
     @Published private(set) var stats: [String: VMStats] = [:]
     @Published private(set) var configDrift: [String: Bool] = [:]
@@ -34,8 +37,11 @@ final class ConnectionSession: ObservableObject, Identifiable {
 
     struct VMStats {
         var cpuPercent: Double
+        /// Guest-reported usage when the balloon driver provides statistics,
+        /// otherwise the QEMU process RSS on the host (see `memIsGuestReported`).
         var memUsedKiB: UInt64
         var memTotalKiB: UInt64
+        var memIsGuestReported: Bool = false
         var diskReadBps: UInt64
         var diskWriteBps: UInt64
         var netRxBps: UInt64
@@ -65,6 +71,8 @@ final class ConnectionSession: ObservableObject, Identifiable {
     private var lastNetSamples: [String: (rxBytes: UInt64, txBytes: UInt64, at: Date)] = [:]
     private var lastBlockDeviceSamples: [String: [String: (read: UInt64, write: UInt64, at: Date)]] = [:]
     private var lastNetDeviceSamples: [String: [String: (read: UInt64, write: UInt64, at: Date)]] = [:]
+    /// Domains we already asked to report balloon statistics (once per run).
+    private var memStatsPollingRequested: Set<String> = []
 
     @Published private(set) var networks: [VirtNetwork] = []
     @Published private(set) var volumes: [StorageVolume] = []
@@ -87,8 +95,9 @@ final class ConnectionSession: ObservableObject, Identifiable {
     var isConnected: Bool { status == .connected }
 
     func connect() async {
-        guard conn == nil else { return }
+        guard conn == nil, status != .connecting else { return }
         status = .connecting
+        failureDetail = nil
         VMMLog.session.info("Connecting to \(self.config.name, privacy: .public)")
         do {
             let c = try await LibvirtConnection.open(uri: config.uri)
@@ -101,9 +110,50 @@ final class ConnectionSession: ObservableObject, Identifiable {
             startPolling()
             VMMLog.session.info("Connected to \(self.config.name, privacy: .public) (\(self.domains.count) VMs)")
         } catch {
-            status = .failed(error.localizedDescription)
+            // A failure after open (event registration) must not leak the handle.
+            conn?.close()
+            conn = nil
+            failureDetail = error.localizedDescription
+            status = .failed(Self.explainConnectError(error.localizedDescription, config: config))
             VMMLog.session.error("Connect failed for \(self.config.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// Turns libvirt's transport errors into something actionable. Most
+    /// first-connect failures on a Mac are SSH trust/auth problems: libvirt
+    /// runs `ssh` without a terminal, so it can't ask about an unknown host
+    /// key or a key passphrase.
+    static func explainConnectError(_ raw: String, config: ConnectionConfig) -> String {
+        let lower = raw.lowercased()
+        let host = config.effectiveHost ?? "the host"
+        if lower.contains("host key verification failed")
+            || lower.contains("remote host identification has changed") {
+            return "SSH doesn't trust \(host)'s host key yet. Use Open in Terminal to connect "
+                + "once and accept it, then Retry."
+        }
+        if lower.contains("/dev/tty") || lower.contains("askpass") || lower.contains("passphrase") {
+            return "SSH wants a password or key passphrase, which it can't ask for here. Add the key "
+                + "to ssh-agent (ssh-add --apple-use-keychain ~/.ssh/id_ed25519), then Retry."
+        }
+        if lower.contains("permission denied") {
+            return config.effectiveTransport == "ssh"
+                ? "SSH key authentication to \(host) was refused. Check the username and that your "
+                  + "key is in ssh-agent or ~/.ssh/config."
+                : "The host refused access: \(raw)"
+        }
+        if lower.contains("could not resolve hostname") || lower.contains("nodename nor servname") {
+            return "Can't resolve \(host). Check the hostname."
+        }
+        if lower.contains("connection refused") {
+            return "\(host) refused the connection. Check the port and that the service is running."
+        }
+        if lower.contains("timed out") || lower.contains("operation timed out") {
+            return "Timed out connecting to \(host)."
+        }
+        if lower.contains("libvirt-sock") || lower.contains("virtqemud-sock") {
+            return "Connected to \(host), but libvirt isn't running there (no libvirt socket)."
+        }
+        return raw
     }
 
     func disconnect() {
@@ -119,8 +169,13 @@ final class ConnectionSession: ObservableObject, Identifiable {
         conn = nil
         domains = []
         pools = []
-        stats = [:]
-        statHistory = [:]
+        networks = []
+        volumes = []
+        usbDevices = []
+        pciDevices = []
+        domainCaps = .fallback
+        hostResourcesLoaded = false
+        resetStatsState()
         hostSummary = nil
         hostMemoryStats = nil
         status = .disconnected
@@ -153,6 +208,7 @@ final class ConnectionSession: ObservableObject, Identifiable {
                 lastNetSamples.removeValue(forKey: uuid)
                 lastBlockDeviceSamples.removeValue(forKey: uuid)
                 lastNetDeviceSamples.removeValue(forKey: uuid)
+                memStatsPollingRequested.remove(uuid)
             } else {
                 Task { await refreshDomainList() }
             }
@@ -192,6 +248,12 @@ final class ConnectionSession: ObservableObject, Identifiable {
         dead.close()
         stopAllForwards()
         conn = nil
+        resetStatsState()
+        status = .reconnecting
+    }
+
+    /// Forgets every per-domain counter (stats, history, rate baselines, drift).
+    private func resetStatsState() {
         stats = [:]
         statHistory = [:]
         configDrift = [:]
@@ -200,7 +262,7 @@ final class ConnectionSession: ObservableObject, Identifiable {
         lastNetSamples = [:]
         lastBlockDeviceSamples = [:]
         lastNetDeviceSamples = [:]
-        status = .reconnecting
+        memStatsPollingRequested = []
     }
 
     private func attemptReconnect() async {
@@ -334,9 +396,14 @@ final class ConnectionSession: ObservableObject, Identifiable {
                 fallback: stats[uuid]?.netDevices ?? [])
             lastNetDeviceSamples[uuid] = netRates.last
 
+            let guestUsed = s.guestUsedKiB
+            let memUsed = guestUsed ?? s.balloonRSSKiB
+            if guestUsed == nil, s.balloonCurrentKiB > 0 { requestMemoryStatsPolling(uuid: uuid) }
+
             next[uuid] = VMStats(cpuPercent: cpu,
-                                 memUsedKiB: s.balloonRSSKiB,
+                                 memUsedKiB: memUsed,
                                  memTotalKiB: s.balloonCurrentKiB,
+                                 memIsGuestReported: guestUsed != nil,
                                  diskReadBps: readBps,
                                  diskWriteBps: writeBps,
                                  netRxBps: rxBps,
@@ -346,7 +413,7 @@ final class ConnectionSession: ObservableObject, Identifiable {
 
             var history = statHistory[uuid] ?? []
             history.append(StatSample(at: now, cpuPercent: cpu,
-                                      memUsedKiB: s.balloonRSSKiB,
+                                      memUsedKiB: memUsed,
                                       memTotalKiB: s.balloonCurrentKiB,
                                       diskReadBps: readBps, diskWriteBps: writeBps,
                                       netRxBps: rxBps, netTxBps: txBps))
@@ -362,7 +429,20 @@ final class ConnectionSession: ObservableObject, Identifiable {
         lastNetSamples = lastNetSamples.filter { next[$0.key] != nil }
         lastBlockDeviceSamples = lastBlockDeviceSamples.filter { next[$0.key] != nil }
         lastNetDeviceSamples = lastNetDeviceSamples.filter { next[$0.key] != nil }
+        // A stopped VM loses its live stats period; ask again after it restarts.
+        memStatsPollingRequested = memStatsPollingRequested.filter { next[$0] != nil }
         await refreshConfigDrift()
+    }
+
+    /// Turns on the guest balloon driver's statistics (live only) so memory use
+    /// reflects what the guest sees instead of the host-side RSS, which for a
+    /// long-running VM is usually the full allocation. Once per domain per run;
+    /// a guest without a virtio balloon simply keeps reporting RSS.
+    private func requestMemoryStatsPolling(uuid: String) {
+        guard AppPreferences.shared.guestMemoryStatsEnabled,
+              !memStatsPollingRequested.contains(uuid), let conn else { return }
+        memStatsPollingRequested.insert(uuid)
+        Task { try? await conn.enableMemoryStatsPolling(uuid: uuid) }
     }
 
     private static func deviceIORates(
@@ -541,8 +621,10 @@ final class ConnectionSession: ObservableObject, Identifiable {
         let live = try DomainConfig(xml: liveXML)
         let saved = try DomainConfig(xml: savedXML)
 
-        if live.vcpu != saved.vcpu {
-            try await conn.setLiveVcpus(uuid: uuid, count: saved.vcpu)
+        // Online vCPUs (the boot count) are what can change live; comparing the
+        // maximum made revert fail whenever a saved edit had raised it.
+        if live.vcpuCurrent != saved.vcpuCurrent, saved.vcpuCurrent <= live.vcpu {
+            try await conn.setLiveVcpus(uuid: uuid, count: saved.vcpuCurrent)
         }
         if live.currentMemoryKiB != saved.currentMemoryKiB {
             try await conn.setLiveMemory(uuid: uuid, kib: saved.currentMemoryKiB)
@@ -550,15 +632,51 @@ final class ConnectionSession: ObservableObject, Identifiable {
 
         let liveMap = live.deviceXMLBySignature()
         let savedMap = saved.deviceXMLBySignature()
-        for sig in Set(liveMap.keys).subtracting(savedMap.keys).sorted() {
+        let liveOnly = Set(liveMap.keys).subtracting(savedMap.keys)
+        let savedOnly = Set(savedMap.keys).subtracting(liveMap.keys)
+
+        // A CD-ROM whose only difference is its media (inserted/ejected) gets
+        // the saved media swapped in place: libvirt refuses to hot-unplug a
+        // CD-ROM, so detach + attach always failed (e.g. after an eject).
+        var liveCDROMs: [String: String] = [:]
+        for sig in liveOnly { if let t = Self.cdromTarget(sig) { liveCDROMs[t] = sig } }
+        var handled = Set<String>()
+        for sig in savedOnly.sorted() {
+            guard let target = Self.cdromTarget(sig), let liveSig = liveCDROMs[target],
+                  let xml = savedMap[sig] else { continue }
+            try await conn.updateDevice(uuid: uuid, deviceXML: xml, live: true, persistent: false)
+            handled.formUnion([sig, liveSig])
+        }
+
+        for sig in liveOnly.subtracting(handled).sorted() {
             guard let xml = liveMap[sig] else { continue }
             try await conn.detachDevice(uuid: uuid, deviceXML: xml, live: true, persistent: false)
         }
-        for sig in Set(savedMap.keys).subtracting(liveMap.keys).sorted() {
+        for sig in savedOnly.subtracting(handled).sorted() {
             guard let xml = savedMap[sig] else { continue }
             try await conn.attachDevice(uuid: uuid, deviceXML: xml, live: true, persistent: false)
         }
         await refreshConfigDrift()
+    }
+
+    /// Makes the running configuration the saved one.
+    func saveLiveAsPersistent(uuid: String) async throws {
+        let xml = try await requireConnection().domainLiveXMLForDefine(uuid: uuid)
+        try await defineXML(xml)
+    }
+
+    /// "bus/target" of a CD-ROM device-diff signature
+    /// (`Disk (cdrom, sata/sda): /path.iso`), nil for anything else.
+    private static func cdromTarget(_ signature: String) -> String? {
+        let prefix = "Disk (cdrom, "
+        guard signature.hasPrefix(prefix),
+              let close = signature.firstIndex(of: ")") else { return nil }
+        return String(signature[signature.index(signature.startIndex,
+                                                offsetBy: prefix.count)..<close])
+    }
+
+    func sendKey(uuid: String, combo: GuestKeyCombo) async throws {
+        try await requireConnection().sendKey(uuid: uuid, combo: combo)
     }
 
     func snapshots(uuid: String) async throws -> [Snapshot] {

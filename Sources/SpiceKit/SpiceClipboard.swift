@@ -49,9 +49,12 @@ final class SpiceClipboard {
 
     func guestRequest(type: UInt32) {
         guard type == 1, let handle else { return }
-        let text = NSPasteboard.general.string(forType: .string) ?? ""
-        guard !text.isEmpty else { return }
-        text.utf8.withContiguousStorageIfAvailable { buf in
+        // Copy into a real byte array: pasteboard strings are bridged NSStrings,
+        // whose UTF-8 view has no contiguous storage when the text isn't ASCII
+        // (accented letters, emoji…) — that used to send nothing at all.
+        // Always answer, even when empty, so the guest's paste doesn't hang.
+        let bytes = Array((NSPasteboard.general.string(forType: .string) ?? "").utf8)
+        bytes.withUnsafeBufferPointer { buf in
             vmm_spice_clipboard_host_notify(handle, type, buf.baseAddress, buf.count)
         }
     }

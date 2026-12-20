@@ -22,9 +22,12 @@ struct CloneVMSheet: View {
         var id: String { rawValue }
     }
     private struct DiskRow: Identifiable {
-        let path: String
+        let key: String          // DiskInfo.sourceKey — what xmlForClone remaps
+        let label: String
+        let clonePath: String?   // host path to copy from; nil → can't be copied
         let isCDROM: Bool
-        var id: String { path }
+        var id: String { key }
+        var actions: [DiskAction] { clonePath == nil ? [.share, .skip] : DiskAction.allCases }
     }
 
     @State private var newName = ""
@@ -34,7 +37,6 @@ struct CloneVMSheet: View {
     @State private var working = false
     @State private var progress = ""
     @State private var error: String?
-    @State private var config: DomainConfig?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -74,21 +76,24 @@ struct CloneVMSheet: View {
                     if !loaded {
                         ProgressView().controlSize(.small)
                     } else if rows.isEmpty {
-                        Text("This VM has no file-backed disks.").foregroundStyle(.secondary)
+                        Text("This VM has no disks.").foregroundStyle(.secondary)
                     } else {
                         ForEach(rows) { row in
                             LabeledContent {
                                 Picker("", selection: Binding(
-                                    get: { actions[row.path] ?? .share },
-                                    set: { actions[row.path] = $0 })) {
-                                    ForEach(DiskAction.allCases) { Text($0.rawValue).tag($0) }
+                                    get: { actions[row.key] ?? .share },
+                                    set: { actions[row.key] = $0 })) {
+                                    ForEach(row.actions) { Text($0.rawValue).tag($0) }
                                 }
                                 .labelsHidden().pickerStyle(.segmented).fixedSize()
                             } label: {
-                                Text(row.path).font(.callout)
+                                Text(row.label).font(.callout)
                                     .lineLimit(1).truncationMode(.middle)
                                 if row.isCDROM {
                                     Text("CD-ROM media").font(.caption).foregroundStyle(.secondary)
+                                } else if row.clonePath == nil {
+                                    Text("Not in a storage pool — can only be shared or skipped")
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -133,22 +138,33 @@ struct CloneVMSheet: View {
 
     private func load() async {
         newName = uniqueName(base: "\(domain.name)-clone")
+        await session.loadHostResources()   // volumes, to resolve pool/volume disks
+        let cfg: DomainConfig
         do {
-            let xml = try await session.domainXML(uuid: domain.uuid)
-            config = try DomainConfig(xml: xml)
+            cfg = try DomainConfig(xml: try await session.editingDomainXML(uuid: domain.uuid))
         } catch let err {
             error = err.localizedDescription
             loaded = true
             return
         }
-        guard let cfg = config else { loaded = true; return }
-        rows = cfg.disks.compactMap { d in
-            guard let src = d.source, src.hasPrefix("/") else { return nil }
-            return DiskRow(path: src, isCDROM: d.device == "cdrom")
+        var newRows: [DiskRow] = []
+        for d in cfg.disks {
+            guard let key = d.sourceKey, let src = d.source,
+                  !newRows.contains(where: { $0.key == key }) else { continue }
+            let path: String?
+            if let pool = d.pool {
+                path = session.volumes.first { $0.pool == pool && $0.name == src }?.path
+            } else {
+                path = src.hasPrefix("/") ? src : nil
+            }
+            let row = DiskRow(key: key, label: path ?? key, clonePath: path, isCDROM: d.device == "cdrom")
+            newRows.append(row)
+            // Copy writable OS/data disks; share media, read-only/shareable disks
+            // and anything that can't be copied.
+            let copy = !row.isCDROM && path != nil && !d.readOnly && !d.shareable
+            actions[key] = copy ? .clone : .share
         }
-        for r in rows {
-            actions[r.path] = r.isCDROM ? .share : .clone
-        }
+        rows = newRows
         loaded = true
     }
 
@@ -162,23 +178,32 @@ struct CloneVMSheet: View {
     }
 
     private func clone() {
-        guard let config else { return }
         working = true
         error = nil
         Task {
             defer { working = false }
+            // Re-read the saved definition now: the sheet may have been opened
+            // while the VM was running (live XML carries runtime-only state).
+            let config: DomainConfig
+            do {
+                config = try DomainConfig(xml: try await session.editingDomainXML(uuid: domain.uuid))
+            } catch let err {
+                error = err.localizedDescription
+                return
+            }
             var pathMap: [String: String] = [:]
             for row in rows {
-                switch actions[row.path] ?? .share {
+                switch actions[row.key] ?? .share {
                 case .share:
                     continue
                 case .skip:
-                    pathMap[row.path] = ""   // handled below by removing the source
+                    pathMap[row.key] = ""   // empty drive (CD-ROM) or detached disk
                 case .clone:
-                    progress = "Copying \((row.path as NSString).lastPathComponent)…"
-                    let volName = cloneVolumeName(row.path)
+                    guard let src = row.clonePath else { continue }
+                    progress = "Copying \((src as NSString).lastPathComponent)…"
+                    let volName = cloneVolumeName(src)
                     do {
-                        pathMap[row.path] = try await session.cloneVolume(path: row.path, newName: volName)
+                        pathMap[row.key] = try await session.cloneVolume(path: src, newName: volName)
                     } catch let err {
                         error = err.localizedDescription
                         return

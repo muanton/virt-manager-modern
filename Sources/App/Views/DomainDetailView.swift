@@ -103,7 +103,38 @@ struct DomainDetailView: View {
         .navigationSubtitle(subtitle(for: domain))
         .toolbar { lifecycleToolbar(domain) }
         .toolbarBackground(.visible, for: .windowToolbar)
-        .background { lifecycleShortcuts(domain) }
+        .focusedSceneValue(\.vmCommands, commandContext(domain))
+    }
+
+    /// Feeds the menu-bar "Virtual Machine" menu (which owns the shortcuts).
+    private func commandContext(_ domain: DomainSummary) -> VMCommandContext {
+        VMCommandContext(
+            name: domain.name,
+            isActive: domain.isActive,
+            isPaused: domain.state.isPaused,
+            hasManagedSave: hasManagedSave,
+            perform: { action in
+                switch action {
+                case .start: performLifecycle(.start)
+                case .pause: performLifecycle(.pause)
+                case .resume: performLifecycle(.resume)
+                case .shutdown: requestLifecycle(.shutdown)
+                case .reboot: requestLifecycle(.reboot)
+                case .forceOff: requestLifecycle(.forceOff)
+                case .save: requestLifecycle(.save)
+                case .clone: onClone(domain)
+                case .delete: onDelete(domain)
+                }
+            },
+            sendKey: { combo in sendKey(combo) },
+            selectTab: { tab = $0 })
+    }
+
+    private func sendKey(_ combo: GuestKeyCombo) {
+        Task {
+            do { try await session.sendKey(uuid: uuid, combo: combo) }
+            catch { lifecycleError = error.localizedDescription }
+        }
     }
 
     @ToolbarContentBuilder
@@ -111,15 +142,15 @@ struct DomainDetailView: View {
         ToolbarItemGroup(placement: .primaryAction) {
             if domain.isActive {
                 if domain.state.isPaused {
-                    button("Resume", "play.fill", .resume, key: .return,
+                    button("Resume", "play.fill", .resume,
                            help: "Resume — continue running the paused VM (⌘↩)")
                 } else {
-                    button("Pause", "pause.fill", .pause, key: "p", modifiers: [.command, .shift],
+                    button("Pause", "pause.fill", .pause,
                            help: "Pause — freeze the VM in memory (⇧⌘P)")
                 }
-                driftAwareButton("Shut Down", "power", .shutdown, key: "d", modifiers: [.command, .shift],
+                driftAwareButton("Shut Down", "power", .shutdown,
                                  help: "Shut Down — graceful ACPI shutdown (⇧⌘D)")
-                driftAwareButton("Reboot", "arrow.clockwise", .reboot, key: "r", modifiers: [.command, .shift],
+                driftAwareButton("Reboot", "arrow.clockwise", .reboot,
                                  help: "Reboot — guest-agent/ACPI restart, hard reset if ignored (⇧⌘R)")
                 if !domain.state.isPaused {
                     Button { requestLifecycle(.save) } label: {
@@ -130,7 +161,6 @@ struct DomainDetailView: View {
                 Button(role: .destructive) {
                     requestLifecycle(.forceOff)
                 } label: { Label("Force Off", systemImage: "bolt.fill") }
-                    .keyboardShortcut(".", modifiers: [.command, .shift])
                     .help("Force Off — pull the plug immediately (⇧⌘.)")
                 Button { onClone(domain) } label: {
                     Label("Clone", systemImage: "plus.square.on.square")
@@ -145,7 +175,6 @@ struct DomainDetailView: View {
                     Label(hasManagedSave ? "Restore" : "Start",
                           systemImage: "play.fill")
                 }
-                .keyboardShortcut(.return, modifiers: .command)
                 .help(hasManagedSave
                       ? "Restore — resume from the saved state on disk (⌘↩)"
                       : "Start — power on the VM (⌘↩)")
@@ -165,43 +194,15 @@ struct DomainDetailView: View {
         }
     }
 
-    /// Hidden buttons so shortcuts work even when toolbar items aren't focused.
-    @ViewBuilder
-    private func lifecycleShortcuts(_ domain: DomainSummary) -> some View {
-        Group {
-            if domain.isActive {
-                if domain.state.isPaused {
-                    Button("") { performLifecycle(.resume) }
-                        .keyboardShortcut(.return, modifiers: .command).hidden()
-                } else {
-                    Button("") { performLifecycle(.pause) }
-                        .keyboardShortcut("p", modifiers: [.command, .shift]).hidden()
-                }
-                Button("") { requestLifecycle(.shutdown) }
-                    .keyboardShortcut("d", modifiers: [.command, .shift]).hidden()
-                Button("") { requestLifecycle(.reboot) }
-                    .keyboardShortcut("r", modifiers: [.command, .shift]).hidden()
-                Button("") { requestLifecycle(.forceOff) }
-                    .keyboardShortcut(".", modifiers: [.command, .shift]).hidden()
-            } else {
-                Button("") { performLifecycle(.start) }
-                    .keyboardShortcut(.return, modifiers: .command).hidden()
-            }
-        }
-    }
-
     private func button(_ title: String, _ symbol: String, _ action: DomainAction,
-                        key: KeyEquivalent, modifiers: EventModifiers = .command,
                         help: String) -> some View {
         Button { requestLifecycle(action) } label: { Label(title, systemImage: symbol) }
-            .keyboardShortcut(key, modifiers: modifiers)
             .help(help)
     }
 
     private func driftAwareButton(_ title: String, _ symbol: String, _ action: DomainAction,
-                                  key: KeyEquivalent, modifiers: EventModifiers = .command,
                                   help: String) -> some View {
-        button(title, symbol, action, key: key, modifiers: modifiers, help: help)
+        button(title, symbol, action, help: help)
     }
 
     private func requestLifecycle(_ action: DomainAction) {

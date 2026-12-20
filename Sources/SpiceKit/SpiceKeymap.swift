@@ -1,17 +1,30 @@
 import Foundation
+import Carbon.HIToolbox
 
 /// Maps macOS virtual keycodes (`NSEvent.keyCode`, the kVK_* constants) to PC XT
 /// set-1 scancodes that the SPICE inputs channel expects. Extended keys are
-/// encoded with 0xE0 in the high byte (e.g. 0xE048 = Up arrow); the shim splits
-/// them into the 0xE0 prefix + low byte.
+/// written with 0xE0 in the high byte (e.g. 0xE048 = Up arrow); the shim turns
+/// that into spice-gtk's `0x100 | code` form.
 enum SpiceKeymap {
-    static func scancode(forMacKeyCode keyCode: UInt16) -> UInt32? { table[keyCode] }
+    static func scancode(forMacKeyCode keyCode: UInt16) -> UInt32? {
+        table[isISOKeyboard ? isoSwapped(keyCode) : keyCode]
+    }
 
-    /// macOS modifier keycode → the bit in `NSEvent.ModifierFlags.rawValue`-ish
-    /// sense isn't used; instead we just need the scancode, which `table` covers.
-    static let modifierKeyCodes: Set<UInt16> = [
-        0x37, 0x36, 0x38, 0x3C, 0x3A, 0x3D, 0x3B, 0x3E, 0x39,
-    ]
+    /// On ISO Mac keyboards macOS reports the key left of "1" (§) as
+    /// kVK_ISO_Section and the extra key left of "Z" as kVK_ANSI_Grave — the
+    /// reverse of their PC positions. Swap them so both land where a PC
+    /// layout expects (grave 0x29, the 102nd key 0x56), as QEMU's Cocoa UI does.
+    private static func isoSwapped(_ keyCode: UInt16) -> UInt16 {
+        switch Int(keyCode) {
+        case kVK_ISO_Section: return UInt16(kVK_ANSI_Grave)
+        case kVK_ANSI_Grave: return UInt16(kVK_ISO_Section)
+        default: return keyCode
+        }
+    }
+
+    private static var isISOKeyboard: Bool {
+        KBGetLayoutType(Int16(LMGetKbdType())) == UInt32(kKeyboardISO)
+    }
 
     private static let table: [UInt16: UInt32] = [
         // Letters
@@ -27,7 +40,8 @@ enum SpiceKeymap {
         // Symbols
         0x1B: 0x0C, 0x18: 0x0D, 0x21: 0x1A, 0x1E: 0x1B, 0x29: 0x27,
         0x27: 0x28, 0x2A: 0x2B, 0x2B: 0x33, 0x2F: 0x34, 0x2C: 0x35,
-        0x32: 0x29,
+        0x32: 0x29,        // ` (grave)
+        0x0A: 0x56,        // ISO § / 102nd key
         // Whitespace / control
         0x24: 0x1C,        // Return
         0x30: 0x0F,        // Tab
@@ -48,6 +62,8 @@ enum SpiceKeymap {
         0x7A: 0x3B, 0x78: 0x3C, 0x63: 0x3D, 0x76: 0x3E, 0x60: 0x3F,
         0x61: 0x40, 0x62: 0x41, 0x64: 0x42, 0x65: 0x43, 0x6D: 0x44,
         0x67: 0x57, 0x6F: 0x58,
+        0x69: 0xE037,      // F13 → Print Screen (its spot on PC keyboards)
+        0x6B: 0x46,        // F14 → Scroll Lock
         // Navigation (extended)
         0x7E: 0xE048,      // Up
         0x7D: 0xE050,      // Down
@@ -64,5 +80,13 @@ enum SpiceKeymap {
         0x57: 0x4C, 0x58: 0x4D, 0x59: 0x47, 0x5B: 0x48, 0x5C: 0x49,
         0x41: 0x53, 0x43: 0x37, 0x45: 0x4E, 0x4E: 0x4A, 0x4B: 0xE035,
         0x4C: 0xE01C,      // Keypad Enter
+        0x47: 0x45,        // Keypad Clear → Num Lock (same key position)
+        0x51: 0x59,        // Keypad =
+        // JIS keyboards
+        0x5D: 0x7D,        // ¥
+        0x5E: 0x73,        // _ (Ro)
+        0x5F: 0x7E,        // Keypad ,
+        0x66: 0x7B,        // 英数 → Muhenkan
+        0x68: 0x70,        // かな → Katakana/Hiragana
     ]
 }

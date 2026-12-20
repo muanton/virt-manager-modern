@@ -72,7 +72,7 @@ void vmm_spice_clipboard_host_grab(VMMSpiceSession *s);
 void vmm_spice_clipboard_host_notify(VMMSpiceSession *s, uint32_t type,
                                      const uint8_t *data, size_t size);
 
-/* Guest audio (playback + microphone via spice-gtk / GStreamer). */
+/* Guest audio playback through CoreAudio (no microphone). Togglable mid-session. */
 void vmm_spice_audio_enable(VMMSpiceSession *s, int enabled);
 
 int vmm_spice_list_monitors(VMMSpiceSession *s, VMMMonitorInfo *out, int max_count);

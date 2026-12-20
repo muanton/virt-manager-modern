@@ -22,6 +22,11 @@ public struct DomainStats: Sendable {
     public let cpuTimeNs: UInt64          // cumulative guest CPU time
     public let balloonCurrentKiB: UInt64  // memory given to the guest
     public let balloonRSSKiB: UInt64      // resident set on the host
+    /// Guest-reported memory the guest could still use without swapping
+    /// (`balloon.usable`, ~MemAvailable). Needs balloon stats polling enabled.
+    public let balloonUsableKiB: UInt64?
+    /// Guest-reported completely free memory (`balloon.unused`, ~MemFree).
+    public let balloonUnusedKiB: UInt64?
     public let vcpuCount: Int
     public let blockReadBytes: UInt64       // cumulative read bytes (all disks)
     public let blockWriteBytes: UInt64      // cumulative write bytes (all disks)
@@ -29,6 +34,21 @@ public struct DomainStats: Sendable {
     public let netTxBytes: UInt64           // cumulative NIC transmit bytes
     public let blockDevices: [BlockDeviceStats]
     public let netDevices: [NetDeviceStats]
+
+    /// Memory the guest itself is using, from the balloon driver's guest
+    /// statistics: allocation minus `usable` (preferred — excludes reclaimable
+    /// page cache) or `unused`. nil when the guest reports no statistics, in
+    /// which case only the host-side RSS is known.
+    public var guestUsedKiB: UInt64? {
+        guard balloonCurrentKiB > 0 else { return nil }
+        if let usable = balloonUsableKiB, usable > 0 {
+            return balloonCurrentKiB > usable ? balloonCurrentKiB - usable : 0
+        }
+        if let unused = balloonUnusedKiB, unused > 0 {
+            return balloonCurrentKiB > unused ? balloonCurrentKiB - unused : 0
+        }
+        return nil
+    }
 }
 
 /// Whether the QEMU guest agent is reachable for a running VM.
@@ -86,6 +106,7 @@ extension LibvirtConnection {
                 let uuid = String(cString: &uuidBuf)
 
                 var cpuTime: UInt64 = 0, current: UInt64 = 0, rss: UInt64 = 0, vcpus = 0
+                var usable: UInt64?, unused: UInt64?
                 var blockAccum: [Int: (name: String?, rd: UInt64, wr: UInt64)] = [:]
                 var netAccum: [Int: (name: String?, rx: UInt64, tx: UInt64)] = [:]
                 for j in 0..<Int(rec.pointee.nparams) {
@@ -95,6 +116,8 @@ extension LibvirtConnection {
                     case "cpu.time":        cpuTime = Self.paramUInt64(p) ?? 0
                     case "balloon.current": current = Self.paramUInt64(p) ?? 0
                     case "balloon.rss":     rss = Self.paramUInt64(p) ?? 0
+                    case "balloon.usable":  usable = Self.paramUInt64(p)
+                    case "balloon.unused":  unused = Self.paramUInt64(p)
                     case "vcpu.current":    vcpus = Int(Self.paramUInt64(p) ?? 0)
                     default:
                         if let (idx, suffix) = Self.indexedSuffix(name, prefix: "block.") {
@@ -135,7 +158,9 @@ extension LibvirtConnection {
                 let rxBytes = nets.reduce(0) { $0 + $1.rxBytes }
                 let txBytes = nets.reduce(0) { $0 + $1.txBytes }
                 out[uuid] = DomainStats(cpuTimeNs: cpuTime, balloonCurrentKiB: current,
-                                        balloonRSSKiB: rss, vcpuCount: vcpus,
+                                        balloonRSSKiB: rss,
+                                        balloonUsableKiB: usable, balloonUnusedKiB: unused,
+                                        vcpuCount: vcpus,
                                         blockReadBytes: rdBytes, blockWriteBytes: wrBytes,
                                         netRxBytes: rxBytes, netTxBytes: txBytes,
                                         blockDevices: blocks, netDevices: nets)

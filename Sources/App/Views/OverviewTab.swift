@@ -109,14 +109,22 @@ struct OverviewTab: View {
                                 .monospacedDigit().frame(width: 44, alignment: .trailing)
                         }
                     }
-                    LabeledContent("Memory") {
+                    LabeledContent {
                         HStack(spacing: 8) {
                             ProgressView(value: Double(min(s.memUsedKiB, s.memTotalKiB)),
                                          total: Double(max(s.memTotalKiB, 1))).frame(width: 160)
                             Text("\(Format.memory(kiB: s.memUsedKiB)) of \(Format.memory(kiB: s.memTotalKiB))")
                                 .monospacedDigit()
                         }
+                    } label: {
+                        Text("Memory")
+                        Text(s.memIsGuestReported ? "Used inside the guest" : "Host memory held by the VM")
                     }
+                    .help(s.memIsGuestReported
+                          ? "Reported by the guest's balloon driver (allocation minus available memory)."
+                          : "The guest reports no memory statistics (no virtio balloon, or polling is off "
+                            + "in Settings), so this is the VM's resident memory on the host — usually "
+                            + "close to its full allocation.")
                     PerDeviceIORow(title: "Disk I/O",
                                    totalRead: s.diskReadBps, totalWrite: s.diskWriteBps,
                                    devices: s.blockDevices)

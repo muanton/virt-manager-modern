@@ -14,6 +14,7 @@ struct VirtManagerModernApp: App {
                 .task { await appState.connectAutostart() }
         }
         .windowToolbarStyle(.unified)
+        .commands { AppCommands() }
 
         Settings {
             PreferencesView(prefs: preferences)
